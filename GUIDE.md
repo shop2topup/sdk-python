@@ -55,7 +55,7 @@ Gift cards (`pack.type === 'voucher'`) need no player: skip `players.check`, and
 ### Node.js / TypeScript
 
 ```ts
-import { Shop2Topup } from '@shop2topup/sdk';
+import { Shop2Topup, newOrderId } from '@shop2topup/sdk';
 
 const s2t = new Shop2Topup({ apiKey: process.env.SHOP2TOPUP_API_KEY! });
 
@@ -68,7 +68,7 @@ const price  = await s2t.catalog.price(packs[0].id);                // show pric
 const player = await s2t.players.check({ packId: packs[0].id, playerId: '123456789' });
 // show player.playerName, buyer confirms
 
-const orderId = crypto.randomUUID();                                // save it in your DB first
+const orderId = newOrderId();                                       // save it in your DB first
 const order = await s2t.orders.buy({
   orderId,
   packId: packs[0].id,
