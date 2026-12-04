@@ -1,0 +1,73 @@
+[build-system]
+requires = ["hatchling>=1.18"]
+build-backend = "hatchling.build"
+
+[project]
+name = "shop2topup"
+version = "1.0.0"
+description = "Official Python SDK for the Shop2Topup Reseller API: game top-ups and gift cards paid from your wallet."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.9"
+authors = [{ name = "Shop2Topup", email = "support@shop2topup.com" }]
+keywords = ["shop2topup", "topup", "gift cards", "reseller", "sdk", "api"]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Typing :: Typed",
+]
+dependencies = []
+
+[project.optional-dependencies]
+async = ["httpx>=0.24"]
+
+[project.urls]
+Homepage = "https://github.com/shop2topup/sdk-python"
+Documentation = "https://shop2topup.com/en/reseller-api/docs/sdk-python"
+Source = "https://github.com/shop2topup/sdk-python"
+Issues = "https://github.com/shop2topup/sdk-python/issues"
+Changelog = "https://github.com/shop2topup/sdk-python/blob/main/CHANGELOG.md"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/shop2topup"]
+
+# The integration guide and the AI guide also land inside the installed package
+# (site-packages/shop2topup/GUIDE.md, FAQ.md, AGENTS.md, llms.txt), so a developer
+# or an AI tool with only the installed wheel can read them.
+[tool.hatch.build.targets.wheel.force-include]
+"GUIDE.md" = "shop2topup/GUIDE.md"
+"FAQ.md" = "shop2topup/FAQ.md"
+"AGENTS.md" = "shop2topup/AGENTS.md"
+"llms.txt" = "shop2topup/llms.txt"
+
+[tool.hatch.build.targets.sdist]
+include = [
+    "src/shop2topup",
+    "tests",
+    "spec",
+    "examples",
+    "scripts",
+    "README.md",
+    "GUIDE.md",
+    "FAQ.md",
+    "AGENTS.md",
+    "llms.txt",
+    "CHANGELOG.md",
+    "LICENSE",
+]
+
+[tool.mypy]
+# Runtime floor is 3.9; current mypy can only target 3.10+, so 3.9 syntax is kept by hand
+# (no match, no X | Y outside string annotations, no dataclass slots/kw_only).
+python_version = "3.10"
+strict = true
+files = ["src/shop2topup"]

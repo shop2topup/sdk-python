@@ -1,0 +1,149 @@
+{
+  "notes": "Shared webhook test vectors. body is the exact raw request body (UTF-8). signature is the X-Shop2Topup-Signature header value. now is the verifier's clock (ISO). tolerance in seconds. expect = 'ok' or an SDK error code. HMACs computed with Node crypto.createHmac('sha256', secret).update(body).",
+  "secret": "5f2b8c1e9a7d4f60b3e1c2d4a5f6e7d8c9b0a1f2e3d4c5b6a7980f1e2d3c4b5a",
+  "vectors": [
+    {
+      "name": "topup_completed",
+      "body": "{\"event\":\"order.completed\",\"timestamp\":\"2026-12-02T10:00:00.000Z\",\"data\":{\"order_id\":\"0b6f3c2e-6a51-4d7e-9a43-1f2d3c4b5a69\",\"status\":\"completed\",\"player_id\":\"123456789\",\"player_name\":\"PlayerOne\",\"subcategory_name\":\"FF 100 Diamonds\",\"quantity\":1,\"charged_amount\":\"0.950000\",\"currency\":\"USD\",\"created_at\":\"2026-12-02T09:59:50.000Z\",\"completed_at\":\"2026-12-02T10:00:00.000Z\",\"sub_transaction_summary\":{\"total\":1,\"completed\":1,\"pending\":0,\"refunded\":0,\"failed\":0,\"retrying\":0,\"processing\":0}}}",
+      "signature": "sha256=a46e7797f5583e319e1aa881f6e0a02ed5bda284b90fb0be2de9bd74f70f9d7f",
+      "now": "2026-12-02T10:01:00.000Z",
+      "tolerance": 300,
+      "expect": "ok",
+      "expectEvent": { "type": "order.completed", "orderId": "0b6f3c2e-6a51-4d7e-9a43-1f2d3c4b5a69", "status": "completed", "charged": "0.950000", "codes": 0, "summary": { "total": 1, "completed": 1, "pending": 0, "refunded": 0 } }
+    },
+    {
+      "name": "topup_refunded",
+      "body": "{\"event\":\"order.refunded\",\"timestamp\":\"2026-12-02T12:05:00.000Z\",\"data\":{\"order_id\":\"7e4d1a9f-2b3c-4d5e-8f60-718293a4b5c6\",\"status\":\"refunded\",\"player_id\":\"998877665\",\"player_name\":null,\"subcategory_name\":\"PUBG Mobile UC 60\",\"quantity\":1,\"charged_amount\":\"0.990000\",\"currency\":\"USD\",\"created_at\":\"2026-12-02T09:50:00.000Z\",\"completed_at\":\"2026-12-02T12:05:00.000Z\",\"sub_transaction_summary\":{\"total\":1,\"completed\":0,\"pending\":0,\"refunded\":1,\"failed\":0,\"retrying\":0,\"processing\":0}}}",
+      "signature": "sha256=cb5a0fd7c5d483d55486be4ca3266b36ca31e4828caadce9a46b393f69264b61",
+      "now": "2026-12-02T12:05:30.000Z",
+      "tolerance": 300,
+      "expect": "ok",
+      "expectEvent": { "type": "order.refunded", "orderId": "7e4d1a9f-2b3c-4d5e-8f60-718293a4b5c6", "status": "refunded", "charged": "0.990000", "codes": 0, "playerName": null }
+    },
+    {
+      "name": "test_event",
+      "body": "{\"event\":\"webhook.test\",\"timestamp\":\"2026-12-02T10:00:00.000Z\",\"data\":{\"message\":\"This is a test webhook from Shop2TopUp. If you received this, your webhook endpoint is working correctly.\"}}",
+      "signature": "sha256=9790cd428749400d24fe0162eadd587bc17d3bfa13061dae38dc3f121bacb3d2",
+      "now": "2026-12-02T10:00:05.000Z",
+      "tolerance": 300,
+      "expect": "ok",
+      "expectEvent": { "type": "webhook.test", "order": null, "messageStartsWith": "This is a test webhook" }
+    },
+    {
+      "name": "gift_card_with_codes",
+      "body": "{\"event\":\"order.completed\",\"timestamp\":\"2026-12-02T10:00:00.000Z\",\"data\":{\"order_id\":\"3c2d1e0f-1a2b-4c3d-9e4f-5a6b7c8d9e0f\",\"status\":\"completed\",\"player_id\":\"\",\"player_name\":null,\"subcategory_name\":\"Steam 10 USD\",\"quantity\":2,\"charged_amount\":\"21.000000\",\"currency\":\"USD\",\"created_at\":\"2026-12-02T09:59:58.000Z\",\"completed_at\":\"2026-12-02T10:00:00.000Z\",\"vouchers\":[{\"code\":\"AAAA-BBBB-CCCC-DDDD\",\"serial_number\":\"SN001\",\"expiry_date\":\"2027-12-31T00:00:00.000Z\"},{\"code\":\"EEEE-FFFF-GGGG-HHHH\",\"serial_number\":null,\"expiry_date\":null}]}}",
+      "signature": "sha256=3c867307d7fb9cc86ddf5f64a31f2fd3e749b3ff9fecbd2a2c3dbcbf0c4219af",
+      "now": "2026-12-02T10:00:10.000Z",
+      "tolerance": 300,
+      "expect": "ok",
+      "expectEvent": { "type": "order.completed", "orderId": "3c2d1e0f-1a2b-4c3d-9e4f-5a6b7c8d9e0f", "status": "completed", "charged": "21.000000", "codes": 2, "firstCode": "AAAA-BBBB-CCCC-DDDD" }
+    },
+    {
+      "name": "uppercase_hex_accepted",
+      "body": "{\"event\":\"webhook.test\",\"timestamp\":\"2026-12-02T10:00:00.000Z\",\"data\":{\"message\":\"This is a test webhook from Shop2TopUp. If you received this, your webhook endpoint is working correctly.\"}}",
+      "signature": "sha256=9790CD428749400D24FE0162EADD587BC17D3BFA13061DAE38DC3F121BACB3D2",
+      "now": "2026-12-02T10:00:05.000Z",
+      "tolerance": 300,
+      "expect": "ok"
+    },
+    {
+      "name": "tampered_body",
+      "body": "{\"event\":\"order.completed\",\"timestamp\":\"2026-12-02T10:00:00.000Z\",\"data\":{\"order_id\":\"0b6f3c2e-6a51-4d7e-9a43-1f2d3c4b5a69\",\"status\":\"completed\",\"player_id\":\"123456789\",\"player_name\":\"PlayerOne\",\"subcategory_name\":\"FF 100 Diamonds\",\"quantity\":1,\"charged_amount\":\"0.950001\",\"currency\":\"USD\",\"created_at\":\"2026-12-02T09:59:50.000Z\",\"completed_at\":\"2026-12-02T10:00:00.000Z\",\"sub_transaction_summary\":{\"total\":1,\"completed\":1,\"pending\":0,\"refunded\":0,\"failed\":0,\"retrying\":0,\"processing\":0}}}",
+      "signature": "sha256=a46e7797f5583e319e1aa881f6e0a02ed5bda284b90fb0be2de9bd74f70f9d7f",
+      "now": "2026-12-02T10:01:00.000Z",
+      "tolerance": 300,
+      "expect": "WEBHOOK_SIGNATURE_INVALID"
+    },
+    {
+      "name": "reserialised_body_fails",
+      "notes": "Same JSON value as topup_completed but with a space after a colon: a verifier that re-serialises parsed JSON instead of hashing raw bytes gets this wrong.",
+      "body": "{\"event\": \"order.completed\",\"timestamp\":\"2026-12-02T10:00:00.000Z\",\"data\":{\"order_id\":\"0b6f3c2e-6a51-4d7e-9a43-1f2d3c4b5a69\",\"status\":\"completed\",\"player_id\":\"123456789\",\"player_name\":\"PlayerOne\",\"subcategory_name\":\"FF 100 Diamonds\",\"quantity\":1,\"charged_amount\":\"0.950000\",\"currency\":\"USD\",\"created_at\":\"2026-12-02T09:59:50.000Z\",\"completed_at\":\"2026-12-02T10:00:00.000Z\",\"sub_transaction_summary\":{\"total\":1,\"completed\":1,\"pending\":0,\"refunded\":0,\"failed\":0,\"retrying\":0,\"processing\":0}}}",
+      "signature": "sha256=a46e7797f5583e319e1aa881f6e0a02ed5bda284b90fb0be2de9bd74f70f9d7f",
+      "now": "2026-12-02T10:01:00.000Z",
+      "tolerance": 300,
+      "expect": "WEBHOOK_SIGNATURE_INVALID"
+    },
+    {
+      "name": "wrong_secret",
+      "useSecret": "0000000000000000000000000000000000000000000000000000000000000000",
+      "body": "{\"event\":\"webhook.test\",\"timestamp\":\"2026-12-02T10:00:00.000Z\",\"data\":{\"message\":\"This is a test webhook from Shop2TopUp. If you received this, your webhook endpoint is working correctly.\"}}",
+      "signature": "sha256=9790cd428749400d24fe0162eadd587bc17d3bfa13061dae38dc3f121bacb3d2",
+      "now": "2026-12-02T10:00:05.000Z",
+      "tolerance": 300,
+      "expect": "WEBHOOK_SIGNATURE_INVALID"
+    },
+    {
+      "name": "wrong_prefix",
+      "body": "{\"event\":\"webhook.test\",\"timestamp\":\"2026-12-02T10:00:00.000Z\",\"data\":{\"message\":\"This is a test webhook from Shop2TopUp. If you received this, your webhook endpoint is working correctly.\"}}",
+      "signature": "sha1=9790cd428749400d24fe0162eadd587bc17d3bfa13061dae38dc3f121bacb3d2",
+      "now": "2026-12-02T10:00:05.000Z",
+      "tolerance": 300,
+      "expect": "WEBHOOK_SIGNATURE_INVALID"
+    },
+    {
+      "name": "missing_header",
+      "body": "{\"event\":\"webhook.test\",\"timestamp\":\"2026-12-02T10:00:00.000Z\",\"data\":{}}",
+      "signature": null,
+      "now": "2026-12-02T10:00:05.000Z",
+      "tolerance": 300,
+      "expect": "WEBHOOK_SIGNATURE_INVALID"
+    },
+    {
+      "name": "too_old",
+      "body": "{\"event\":\"webhook.test\",\"timestamp\":\"2026-12-02T10:00:00.000Z\",\"data\":{\"message\":\"This is a test webhook from Shop2TopUp. If you received this, your webhook endpoint is working correctly.\"}}",
+      "signature": "sha256=9790cd428749400d24fe0162eadd587bc17d3bfa13061dae38dc3f121bacb3d2",
+      "now": "2026-12-02T10:10:00.000Z",
+      "tolerance": 300,
+      "expect": "WEBHOOK_TIMESTAMP_TOO_OLD"
+    },
+    {
+      "name": "too_far_in_future",
+      "body": "{\"event\":\"webhook.test\",\"timestamp\":\"2026-12-02T10:00:00.000Z\",\"data\":{\"message\":\"This is a test webhook from Shop2TopUp. If you received this, your webhook endpoint is working correctly.\"}}",
+      "signature": "sha256=9790cd428749400d24fe0162eadd587bc17d3bfa13061dae38dc3f121bacb3d2",
+      "now": "2026-12-02T09:50:00.000Z",
+      "tolerance": 300,
+      "expect": "WEBHOOK_TIMESTAMP_TOO_OLD"
+    },
+    {
+      "name": "tolerance_zero_disables_age_check",
+      "body": "{\"event\":\"webhook.test\",\"timestamp\":\"2026-12-02T10:00:00.000Z\",\"data\":{\"message\":\"This is a test webhook from Shop2TopUp. If you received this, your webhook endpoint is working correctly.\"}}",
+      "signature": "sha256=9790cd428749400d24fe0162eadd587bc17d3bfa13061dae38dc3f121bacb3d2",
+      "now": "2027-06-01T00:00:00.000Z",
+      "tolerance": 0,
+      "expect": "ok"
+    },
+    {
+      "name": "valid_signature_not_json",
+      "body": "not json",
+      "signature": "sha256=b61039f4fdb22add36e615747e16e7a6091adc4cd8147ca9e3580b138326acaa",
+      "now": "2026-12-02T10:00:05.000Z",
+      "tolerance": 300,
+      "expect": "WEBHOOK_PAYLOAD_INVALID"
+    },
+    {
+      "name": "valid_signature_no_event",
+      "body": "{\"timestamp\":\"2026-12-02T10:00:00.000Z\",\"data\":{}}",
+      "signature": "sha256=fd833338c8f5a86d67574fd117a9048aebf1d109aa58373e0163cc4a485da314",
+      "now": "2026-12-02T10:00:05.000Z",
+      "tolerance": 300,
+      "expect": "WEBHOOK_PAYLOAD_INVALID"
+    },
+    {
+      "name": "valid_signature_bad_timestamp",
+      "body": "{\"event\":\"order.completed\",\"timestamp\":\"yesterday\",\"data\":{}}",
+      "signature": "sha256=35e5bc457671dbac246e0987647baf055d3a86fa01817478a23c0334516fafdb",
+      "now": "2026-12-02T10:00:05.000Z",
+      "tolerance": 300,
+      "expect": "WEBHOOK_PAYLOAD_INVALID"
+    },
+    {
+      "name": "missing_secret",
+      "useSecret": null,
+      "body": "{\"event\":\"webhook.test\",\"timestamp\":\"2026-12-02T10:00:00.000Z\",\"data\":{}}",
+      "signature": "sha256=9790cd428749400d24fe0162eadd587bc17d3bfa13061dae38dc3f121bacb3d2",
+      "now": "2026-12-02T10:00:05.000Z",
+      "tolerance": 300,
+      "expect": "WEBHOOK_SECRET_MISSING"
+    }
+  ]
+}

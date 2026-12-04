@@ -1,0 +1,1765 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Shop2Topup Reseller API",
+    "version": "1.0.0",
+    "summary": "Programmatic game top-ups, gift cards and voucher fulfilment for resellers.",
+    "description": "The Shop2Topup Reseller API lets you browse a live product catalog, validate a player account, place an order and track its fulfilment — entirely over HTTP/JSON.\n\n## Base URL\n\n```\nhttps://shop2topup.com/api/endpoints/v1\n```\n\nEvery path in this document is relative to that base URL.\n\n## Authentication\n\nAll endpoints require an API key, issued from the **API Access** panel of your reseller dashboard, sent on every request:\n\n```\nAuthorization: Bearer <keyId>.<secret>\n```\n\nThe key is a two-part credential: a public `keyId` used to look up your account, and a `secret` that is never stored in plaintext on our side. The server verifies the presented secret against a keyed HMAC digest held for your account. Because only the digest is stored, a lost secret cannot be recovered — regenerate the key instead. Treat the full key as a password: send it only from your backend, never from a browser or mobile client, and never commit it to source control.\n\nAn optional IP allowlist can be attached to a key from the same panel. When set, requests from any other address are rejected with `IP_NOT_ALLOWED`.\n\n## Response envelope\n\nSuccessful responses are wrapped in a `data` envelope:\n\n```json\n{ \"success\": true, \"data\": { } }\n```\n\nTwo endpoints deviate from this and are documented individually: `GET /account` returns its payload under `account`, and `POST /orders/create` nests a second `success`/`data` envelope inside `data`.\n\nErrors always use the same shape:\n\n```json\n{ \"success\": false, \"error\": { \"code\": \"INSUFFICIENT_BALANCE\", \"message\": \"Insufficient balance\", \"action\": \"TOP_UP\", \"retryable\": false, \"retry_after\": null } }\n```\n\nBranch on `error.code` — or on `error.action` for a code your integration does not recognise — not on `error.message`, which is human-facing and may be reworded. `action` says what to do next, `retryable` is `true` when the same request may succeed later, and `retry_after` gives the seconds to wait (or `null`). Whenever `retry_after` is set, the response also carries a `Retry-After` header with the same value. The complete catalog of codes is listed under the **errors** tag and is also available machine-readably in the `x-error-catalog` extension at the root of this document.\n\n## Idempotency\n\n`POST /orders/create` requires you to supply `order_id`, a UUID you generate. It acts as the idempotency key: an `order_id` can create at most one order, so retrying with the same UUID can never charge your wallet twice — if an earlier attempt already created the order, the retry is refused with `DUPLICATE_ORDER` (action `CHECK_ORDER`) and you read the order with `GET /orders/{orderId}`. Generate the UUID **before** the first attempt and reuse it for every retry of that same order. Any UUID version is accepted.\n\n## Money\n\nAll amounts are USD strings, not floats — `\"0.950000\"`, not `0.95`. Parse them with a decimal type. Prices carry six decimal places; never round-trip them through a binary floating point number.\n\n## Rate limits\n\nLimits are counted per account, in a 60-second window:\n\n| Endpoint | Limit |\n| --- | --- |\n| `GET /catalog/*` (all five, one shared bucket) | 5000 / 60s |\n| `POST /orders/create` | 5000 / 60s |\n| `GET /orders/{orderId}` | 3 / 60s per `order_id` |\n| `POST /orders/batch` | 2 / 60s |\n| `GET /orders` | 2 / 60s |\n| `GET /account` | 60 / 60s |\n\nThose responses carry `X-RateLimit-Limit`, `X-RateLimit-Remaining` and `X-RateLimit-Reset`. `POST /player/validate` is the exception: it is metered by your **daily player-check quota** rather than a per-minute bucket, so it sends no `X-RateLimit-*` headers and its `429` reports the quota (`limit`, `current`, `remaining`, `reset_at`, `reset_in_seconds`) inside `error`.\n\nOn any `429` the `Retry-After` header and `error.retry_after` tell you how long to wait.\n\n## Suggested integration order\n\n1. `GET /catalog/big-categories` → `GET /catalog/categories` → `GET /catalog/subcategories` to find the `item_id` you want to sell.\n2. `GET /catalog/category/{categoryId}/requirements` to learn which player fields that game needs.\n3. `POST /player/validate` to confirm the player exists and resolve their display name.\n4. `GET /catalog/subcategory/{itemId}/price` to read the exact price you will be charged.\n5. `POST /orders/create` with that price as `expected_unit_price` for price protection.\n6. `GET /orders/{orderId}` (or `POST /orders/batch`) to poll until the order reaches a terminal status.",
+    "termsOfService": "https://shop2topup.com/en/terms-of-service",
+    "license": {
+      "name": "Proprietary — use governed by the Shop2Topup Terms of Service",
+      "url": "https://shop2topup.com/en/terms-of-service"
+    },
+    "contact": {
+      "name": "Shop2Topup Reseller API Support",
+      "url": "https://shop2topup.com/en/reseller-api",
+      "email": "support@shop2topup.com"
+    }
+  },
+  "externalDocs": {
+    "description": "Full reseller API reference",
+    "url": "https://shop2topup.com/en/reseller-api/docs"
+  },
+  "servers": [
+    {
+      "url": "https://shop2topup.com/api/endpoints/v1",
+      "description": "Production"
+    }
+  ],
+  "security": [
+    {
+      "ApiKeyAuth": []
+    }
+  ],
+  "tags": [
+    {
+      "name": "catalog",
+      "description": "Browse the product catalog. The hierarchy is **big category** (e.g. Mobile Games) → **category** (a single game or brand) → **subcategory** (a purchasable denomination, identified by `item_id`).\n\nAll five catalog endpoints share one rate-limit bucket of 5000 requests per 60 seconds per account. Catalog data changes slowly — cache it on your side and refresh periodically rather than calling on every page view. Prices, however, are account-specific and should be read fresh from `GET /catalog/subcategory/{itemId}/price` immediately before creating an order."
+    },
+    {
+      "name": "player",
+      "description": "Validate that a player account exists before you charge a customer or place an order.\n\nWhich fields a game needs is not fixed: call `GET /catalog/category/{categoryId}/requirements` first and build your form from the returned field descriptors. Validation resolves the player's display name, which you should show to the buyer for confirmation — this is the single most effective way to prevent top-ups delivered to the wrong account."
+    },
+    {
+      "name": "orders",
+      "description": "Create orders and track fulfilment.\n\nOrder creation is idempotent on the `order_id` UUID that you generate. Your wallet is debited when the order is accepted; fulfilment then happens asynchronously, so an order is normally `pending` at creation and reaches `completed`, `partial` or `refunded` later. Poll `GET /orders/{orderId}` for a single order, or `POST /orders/batch` for up to 50 at a time. Order-status and listing endpoints are deliberately tightly rate limited — poll on an interval, and prefer batch lookups over per-order polling loops."
+    },
+    {
+      "name": "account",
+      "description": "Read the authenticated account's identity and wallet balance. Useful as a health check that a newly issued API key works, and to guard against `INSUFFICIENT_BALANCE` before a batch of orders."
+    },
+    {
+      "name": "errors",
+      "description": "Every error response uses the same envelope. Branch on `error.code` — or on `error.action` for a code your integration does not recognise — never on `error.message`, which is human-facing and may be reworded.\n\n```json\n{\n  \"success\": false,\n  \"error\": {\n    \"code\": \"PLAYER_CHECK_UNAVAILABLE\",\n    \"message\": \"Player IDs for this game can't be verified right now. The player ID was not rejected — try again in a few minutes.\",\n    \"action\": \"RETRY_LATER\",\n    \"retryable\": true,\n    \"retry_after\": 60\n  }\n}\n```\n\nEvery error carries `code`, `message`, `action`, `retryable` and `retry_after` (seconds, or `null`), plus `details` when there is more to say (for example `details.field`). Whenever `retry_after` is set, the response also has a `Retry-After` header with the same value.\n\nThe same catalog is exposed machine-readably as the `x-error-catalog` extension at the root of this document.\n\n### Actions\n\n| `action` | `retryable` | What to do |\n| --- | --- | --- |\n| `FIX_INPUT` | `false` | The request itself is wrong. Correct the named input and send it again. |\n| `RETRY_SOON` | `true` | Send the same request again after `retry_after` seconds (a few seconds). |\n| `RETRY_LATER` | `true` | Temporarily unavailable. Send the same request again later — after `retry_after` seconds when it is set. |\n| `TOP_UP` | `false` | Your wallet balance is too low. Top up, then send the request again. |\n| `CHOOSE_OTHER` | `false` | This product cannot be delivered to this player. Pick another product. |\n| `CONTACT_SUPPORT` | `false` | Sending the request again will not help. Contact support. |\n| `CHECK_ORDER` | `false` | The order may already exist. Read it with `GET /orders/{orderId}` before creating another. |\n| `SIGN_IN` | `false` | The credentials are not accepted for this request. |\n\n### Authentication (401)\n\n| Code | HTTP | Action | `retry_after` | Meaning | What to do |\n| --- | --- | --- | --- | --- | --- |\n| `MISSING_API_KEY` | 401 | `FIX_INPUT` | — | No Authorization header was provided, or the header format is incorrect. | Include the header: `Authorization: Bearer <keyId>.<secret>` |\n| `INVALID_API_KEY` | 401 | `FIX_INPUT` | — | The provided API key does not match any active key in the system. | Verify your key ID and secret are correct. Regenerate the key from the API Access panel if needed. |\n\n### Authorization (403)\n\n| Code | HTTP | Action | `retry_after` | Meaning | What to do |\n| --- | --- | --- | --- | --- | --- |\n| `ACCOUNT_DISABLED` | 403 | — | — | **No longer returned — use `ACCOUNT_FROZEN`.** An account that cannot place orders answers `ACCOUNT_FROZEN` (HTTP 403). | Handle `ACCOUNT_FROZEN` instead. |\n| `ACCOUNT_FROZEN` | 403 | `CONTACT_SUPPORT` | — | Your account has been temporarily frozen, usually due to suspicious activity. | Contact support to unfreeze your account. |\n| `IP_NOT_ALLOWED` | 403 | `FIX_INPUT` | — | The request originated from an IP address not in your API key allowlist. | Add your server IP to the allowlist in the API Access panel, or remove IP restrictions. |\n| `RELOAD_REQUIRED` | 403 | `TOP_UP` | — | This account has never been reloaded and its first 7 days are over, so prices are hidden. `GET /catalog/subcategories` still lists the products, without prices and with `prices_locked: true`; `GET /catalog/subcategory/{itemId}/price` answers this code. | Reload your account from the Reload page of your panel, then send the request again. |\n\n### Request validation (400)\n\n| Code | HTTP | Action | `retry_after` | Meaning | What to do |\n| --- | --- | --- | --- | --- | --- |\n| `MISSING_REQUIRED_FIELD` | 400 | `FIX_INPUT` | — | A required field is missing from the request body. For player requirements, `details.field` names the missing field. | Check the endpoint documentation — and `GET /catalog/category/{categoryId}/requirements` for player fields — then send every required field. |\n| `INVALID_PARAMETER_FORMAT` | 400 | `FIX_INPUT` | — | A requirement field has the wrong format (for example text in a numeric field). `details.field` names the field. | Re-read the category requirements and send the field in the format its `data_type` and validation rules expect. |\n| `INVALID_PARAMETER_VALUE` | 400 | `FIX_INPUT` | — | A requirement field is outside its allowed values (below the minimum, above the maximum, or not one of its `select_options`). `details.field` names the field. | Send a value the category requirements allow for that field. |\n| `INVALID_PARAMETER_LENGTH` | 400 | `FIX_INPUT` | — | A requirement field is shorter or longer than allowed. `details.field` names the field. | Check `min_length` / `max_length` in the category requirements. |\n| `INVALID_UUID_FORMAT` | 400 | `FIX_INPUT` | — | The `order_id` is not a valid UUID format. | Use any valid UUID format (v1, v4, v7, etc). Format: `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`. |\n| `INVALID_QUANTITY` | 400 | `FIX_INPUT` | — | Quantity must be a positive integer. | Provide a quantity >= 1 as an integer. |\n| `INVALID_CATEGORY_ID` | 400 | `FIX_INPUT` | — | The provided `categoryId` is not a valid number. | Use the Catalog Explorer or `GET /catalog/categories` to find valid category IDs. |\n| `INVALID_BIG_CATEGORY_ID` | 400 | `FIX_INPUT` | — | The provided `bigCategoryId` is not a valid number. | Use the Catalog Explorer or `GET /catalog/big-categories` to find valid big category IDs. |\n| `INVALID_ITEM_ID` | 400 | `FIX_INPUT` | — | The provided item ID is not valid. | Use the Catalog Explorer or `GET /catalog/subcategories` to find valid item IDs. |\n| `INVALID_SUBCATEGORY` | 400 | `FIX_INPUT` | — | The subcategory ID does not exist. | Verify the `sub_category_id` using the catalog endpoints. |\n| `INVALID_PRODUCT_CONFIG` | 400 | — | — | **No longer returned — use `MISSING_REQUIRED_FIELD`.** A missing requirement field now answers `MISSING_REQUIRED_FIELD`; a product that cannot be sold right now answers `PRODUCT_UNAVAILABLE`. | Handle `MISSING_REQUIRED_FIELD` and `PRODUCT_UNAVAILABLE` instead. |\n| `INVALID_PAGINATION` | 400 | `FIX_INPUT` | — | Page or limit values are out of range. | Use page >= 1 and limit between 1 and 100. |\n| `INVALID_DATE_FORMAT` | 400 | `FIX_INPUT` | — | The `created_after` or `created_before` parameter is not a valid ISO 8601 date. | Use ISO 8601 format: `2024-01-01T00:00:00Z`. |\n\n### Player validation (400 / 429 / 503)\n\n| Code | HTTP | Action | `retry_after` | Meaning | What to do |\n| --- | --- | --- | --- | --- | --- |\n| `PLAYER_NOT_FOUND` | 400 | `FIX_INPUT` | — | The game confirmed that this player ID does not exist. Only a confirmed answer returns this code — when the ID cannot be checked you get `PLAYER_CHECK_UNAVAILABLE` instead. | Verify the player ID is correct. Check if a `zone_id` is required for the game. |\n| `PLAYER_CHECK_UNAVAILABLE` | 503 | `RETRY_LATER` | 60 s | Player IDs for this game cannot be checked at the moment. The player ID was NOT rejected. | Try the same request again after `retry_after` seconds. Do not tell your customer the ID is wrong. |\n| `PLAYER_BUSY` | 429 | `RETRY_SOON` | 5 s | Another request for the same player ID is still being checked. | Send the request again after `retry_after` seconds. |\n| `PLAYER_VALIDATION_FAILED` | 400 | — | — | **No longer returned — use `PLAYER_CHECK_UNAVAILABLE`.** A player ID that cannot be checked right now answers `PLAYER_CHECK_UNAVAILABLE` (HTTP 503). | Handle `PLAYER_CHECK_UNAVAILABLE` instead. |\n| `REGION_MISMATCH` | 400 | `CHOOSE_OTHER` | — | The player belongs to a region this product cannot be delivered to. The error carries `player_region` and `player_name`. | Choose the product for the player's region. |\n\n### Business rules (400 / 409)\n\n| Code | HTTP | Action | `retry_after` | Meaning | What to do |\n| --- | --- | --- | --- | --- | --- |\n| `INSUFFICIENT_BALANCE` | 400 | `TOP_UP` | — | Your wallet does not have enough funds to complete this order. | Top up your wallet from the Reload page before placing the order. |\n| `OUT_OF_STOCK` | 400 | `RETRY_LATER` | — | The requested product is out of stock right now. | Try again later or choose a different product. |\n| `INSUFFICIENT_STOCK` | 400 | `FIX_INPUT` | — | Fewer units are available than your order asked for. `error.max_quantity` is how many units can be ordered right now. Nothing was charged. | Send the order again with a quantity of `error.max_quantity` or less. |\n| `PRODUCT_UNAVAILABLE` | 409 | `RETRY_LATER` | — | The product exists but cannot be sold right now. | Try again later, or choose a different product. |\n| `PRICING_UPDATING` | 409 | `RETRY_SOON` | 30 s | This product's price is being refreshed. | Send the same request again after `retry_after` seconds, then re-check the price. |\n| `OFFER_NOT_FOUND` | 400 | `CHOOSE_OTHER` | — | A one-time offer (for example a first-top-up bonus) is not available for this player account — it may already have been used. | Choose a different product for this player. |\n| `DUPLICATE_ORDER` | 409 | `CHECK_ORDER` | — | An order with this UUID already exists. This is an idempotency protection. | Generate a new UUID for a new order. Getting this on a retry means the first attempt went through: read that order with GET /orders/{orderId} instead of creating another. |\n| `PRICE_INCREASED` | 400 | `FIX_INPUT` | — | The current unit price is higher than the `expected_unit_price` you provided. | Fetch the latest price with `GET /catalog/subcategory/{itemId}/price` and update `expected_unit_price`. |\n| `SUBCATEGORY_DISABLED` | 400 | — | — | **No longer returned — use `PRODUCT_UNAVAILABLE`.** A product that cannot be sold right now answers `PRODUCT_UNAVAILABLE` (HTTP 409). | Handle `PRODUCT_UNAVAILABLE` instead. |\n\n### Not found (404)\n\n| Code | HTTP | Action | `retry_after` | Meaning | What to do |\n| --- | --- | --- | --- | --- | --- |\n| `ORDER_NOT_FOUND` | 404 | `FIX_INPUT` | — | No order exists with the given order ID. | Verify the order ID is correct. |\n| `ITEM_NOT_FOUND` | 404 | `FIX_INPUT` | — | The requested catalog item does not exist. | Use the catalog endpoints to find valid item IDs. |\n| `NO_REQUIREMENTS_FOUND` | 404 | `RETRY_LATER` | — | The category has no player requirements to return right now. | Try again later, or pick another category. |\n| `ITEM_NOT_AVAILABLE` | 404 | — | — | **No longer returned — use `PRODUCT_UNAVAILABLE`.** An item that exists but cannot be sold right now answers `PRODUCT_UNAVAILABLE` (HTTP 409). | Handle `PRODUCT_UNAVAILABLE` instead. |\n\n### Batch request validation (400)\n\n| Code | HTTP | Action | `retry_after` | Meaning | What to do |\n| --- | --- | --- | --- | --- | --- |\n| `INVALID_ORDER_IDS_FORMAT` | 400 | `FIX_INPUT` | — | The `order_ids` field must be an array of strings. | Provide `order_ids` as: `{ \"order_ids\": [\"uuid1\", \"uuid2\"] }`. |\n| `EMPTY_ORDER_IDS` | 400 | `FIX_INPUT` | — | The `order_ids` array cannot be empty. | Provide at least one order ID in the array. |\n| `TOO_MANY_ORDER_IDS` | 400 | `FIX_INPUT` | — | Maximum 50 order IDs can be queried at once. | Split your request into batches of 50 or fewer. |\n\n### Rate limiting (429)\n\n| Code | HTTP | Action | `retry_after` | Meaning | What to do |\n| --- | --- | --- | --- | --- | --- |\n| `RATE_LIMIT_EXCEEDED` | 429 | `RETRY_LATER` | until the window resets | You have exceeded the limit for this endpoint. The per-minute buckets (catalog, orders, account) send `X-RateLimit-Limit`, `X-RateLimit-Remaining` and `X-RateLimit-Reset` on every response, and `details` repeats limit, remaining (0), `retry_after` and `window_seconds`. `POST /player/validate` is metered by your daily player-check quota instead: it sends no `X-RateLimit-*` headers, and its 429 carries `limit`, `current`, `remaining`, `reset_at` and `reset_in_seconds` inside `error`. | Wait the seconds in `retry_after` or the `Retry-After` header before retrying. On the per-minute endpoints, watch `X-RateLimit-Remaining` to avoid hitting the limit at all. |\n\n### Server side (5xx)\n\n| Code | HTTP | Action | `retry_after` | Meaning | What to do |\n| --- | --- | --- | --- | --- | --- |\n| `INTERNAL_ERROR` | 500 | `RETRY_LATER` | 30 s | An unexpected error occurred on the server. | Send the request again after `retry_after` seconds. For `POST /orders/create` reuse the same `order_id`, so the order can never be created twice. If it persists, contact support. |\n| `SERVICE_UNAVAILABLE` | 503 | — | — | **No longer returned — use `INTERNAL_ERROR`.** A server-side fault answers `INTERNAL_ERROR` (HTTP 500); the only 503 is `PLAYER_CHECK_UNAVAILABLE`, when a player ID cannot be checked right now. | Handle `INTERNAL_ERROR` and `PLAYER_CHECK_UNAVAILABLE` instead. |"
+    }
+  ],
+  "paths": {
+    "/catalog/big-categories": {
+      "get": {
+        "operationId": "listBigCategories",
+        "tags": ["catalog"],
+        "summary": "List big categories",
+        "description": "Returns every top-level category available to your account — for example Mobile Games, PC Games or Gift Cards.\n\nRate limit: 5000 requests / 60 s per account, shared across all catalog endpoints.",
+        "parameters": [
+          { "$ref": "#/components/parameters/ForUi" },
+          { "$ref": "#/components/parameters/Locale" }
+        ],
+        "responses": {
+          "200": {
+            "description": "The list of big categories.",
+            "headers": { "X-RateLimit-Limit": { "$ref": "#/components/headers/XRateLimitLimit" }, "X-RateLimit-Remaining": { "$ref": "#/components/headers/XRateLimitRemaining" }, "X-RateLimit-Reset": { "$ref": "#/components/headers/XRateLimitReset" } },
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/BigCategoryListResponse" },
+                "examples": {
+                  "default": {
+                    "summary": "Two big categories",
+                    "value": {
+                      "success": true,
+                      "data": [
+                        { "id": 1, "name": "Mobile Games", "description": "Popular mobile game top-ups" },
+                        { "id": 2, "name": "PC Games", "description": "PC game credits and items" }
+                      ]
+                    }
+                  },
+                  "withImages": {
+                    "summary": "With for_ui=true",
+                    "value": {
+                      "success": true,
+                      "data": [
+                        {
+                          "id": 1,
+                          "name": "Mobile Games",
+                          "description": "Popular mobile game top-ups",
+                          "image_url": "https://shop2topup.com/api/public/images/big-category-1.webp"
+                        }
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "429": { "$ref": "#/components/responses/TooManyRequests" },
+          "500": { "$ref": "#/components/responses/InternalError" }
+        }
+      }
+    },
+    "/catalog/categories": {
+      "get": {
+        "operationId": "listCategories",
+        "tags": ["catalog"],
+        "summary": "List categories",
+        "description": "Returns categories, optionally narrowed to one big category. Each category represents a single game or brand.\n\nRate limit: 5000 requests / 60 s per account, shared across all catalog endpoints.",
+        "parameters": [
+          { "$ref": "#/components/parameters/BigCategoryIdFilter" },
+          { "$ref": "#/components/parameters/ForUi" }
+        ],
+        "responses": {
+          "200": {
+            "description": "The list of categories.",
+            "headers": { "X-RateLimit-Limit": { "$ref": "#/components/headers/XRateLimitLimit" }, "X-RateLimit-Remaining": { "$ref": "#/components/headers/XRateLimitRemaining" }, "X-RateLimit-Reset": { "$ref": "#/components/headers/XRateLimitReset" } },
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/CategoryListResponse" },
+                "examples": {
+                  "default": {
+                    "summary": "Categories in big category 1",
+                    "value": {
+                      "success": true,
+                      "data": [
+                        {
+                          "id": 12,
+                          "name": "Free Fire",
+                          "description": "Garena Free Fire diamonds",
+                          "big_category_id": 1,
+                          "big_category_name": "Mobile Games"
+                        }
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "429": { "$ref": "#/components/responses/TooManyRequests" },
+          "500": { "$ref": "#/components/responses/InternalError" }
+        }
+      }
+    },
+    "/catalog/subcategories": {
+      "get": {
+        "operationId": "listSubcategories",
+        "tags": ["catalog"],
+        "summary": "List subcategories (products)",
+        "description": "Returns the purchasable denominations, optionally narrowed to one category. Each subcategory is one buyable item, identified by `item_id`.\n\n`price` is already personalised to your account. It is a point-in-time value: read `GET /catalog/subcategory/{itemId}/price` immediately before ordering and pass the result as `expected_unit_price`.\n\n`in_stock` tells you whether each product can be ordered right now. It is refreshed about once a minute, so use it to show or hide products in your shop. It is not a reservation: the order itself is checked again when you place it, and answers `OUT_OF_STOCK` if the product sold out in the meantime.\n\nRate limit: 5000 requests / 60 s per account, shared across all catalog endpoints.",
+        "parameters": [{ "$ref": "#/components/parameters/CategoryIdFilter" }],
+        "responses": {
+          "200": {
+            "description": "The list of subcategories.",
+            "headers": { "X-RateLimit-Limit": { "$ref": "#/components/headers/XRateLimitLimit" }, "X-RateLimit-Remaining": { "$ref": "#/components/headers/XRateLimitRemaining" }, "X-RateLimit-Reset": { "$ref": "#/components/headers/XRateLimitReset" } },
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/SubcategoryListResponse" },
+                "examples": {
+                  "default": {
+                    "summary": "One product",
+                    "value": {
+                      "success": true,
+                      "data": [
+                        {
+                          "id": 999,
+                          "item_id": 999,
+                          "name": "FF 100 Diamonds",
+                          "description": "100 Free Fire Diamonds",
+                          "category_id": 12,
+                          "category_name": "Free Fire",
+                          "price": 0.95,
+                          "in_stock": true,
+                          "product_type": "topup",
+                          "fulfillment_type": "api",
+                          "returns_voucher": false,
+                          "conditions": {}
+                        }
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "429": { "$ref": "#/components/responses/TooManyRequests" },
+          "500": { "$ref": "#/components/responses/InternalError" }
+        }
+      }
+    },
+    "/catalog/subcategory/{itemId}/price": {
+      "get": {
+        "operationId": "getSubcategoryPrice",
+        "tags": ["catalog"],
+        "summary": "Get item price",
+        "description": "Returns the current price of one item for your account, with any discount already applied.\n\n`unit_price` is exactly what your wallet will be charged per unit. Pass it as `expected_unit_price` on `POST /orders/create` to get price protection: if the price moves above that value before the order is accepted, the order is rejected with `PRICE_INCREASED` instead of silently costing more.\n\nAn item that exists but cannot be sold right now answers `PRODUCT_UNAVAILABLE` (HTTP 409, action `RETRY_LATER`).\n\n`in_stock` is the same flag as on `GET /catalog/subcategories`: whether the item can be ordered right now, refreshed about once a minute.\n\nRate limit: 5000 requests / 60 s per account, shared across all catalog endpoints.",
+        "parameters": [{ "$ref": "#/components/parameters/ItemIdPath" }],
+        "responses": {
+          "200": {
+            "description": "The current price for this item.",
+            "headers": { "X-RateLimit-Limit": { "$ref": "#/components/headers/XRateLimitLimit" }, "X-RateLimit-Remaining": { "$ref": "#/components/headers/XRateLimitRemaining" }, "X-RateLimit-Reset": { "$ref": "#/components/headers/XRateLimitReset" } },
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/SubcategoryPriceResponse" },
+                "examples": {
+                  "default": {
+                    "summary": "Discounted price",
+                    "value": {
+                      "success": true,
+                      "data": {
+                        "item_id": 999,
+                        "item_name": "FF 100 Diamonds",
+                        "unit_price": "0.950000",
+                        "currency": "USD",
+                        "original_price": "0.990000",
+                        "discount_applied": 0.04,
+                        "pricing_level_id": null,
+                        "in_stock": true,
+                        "timestamp": "2024-06-15T12:00:00Z"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "409": { "$ref": "#/components/responses/ProductUnavailable" },
+          "429": { "$ref": "#/components/responses/TooManyRequests" },
+          "500": { "$ref": "#/components/responses/InternalError" }
+        }
+      }
+    },
+    "/catalog/category/{categoryId}/requirements": {
+      "get": {
+        "operationId": "getCategoryRequirements",
+        "tags": ["catalog"],
+        "summary": "Get category requirements",
+        "description": "Returns the field descriptors a given game needs in order to identify a player — player ID, server, region, and so on.\n\nDrive your checkout form from this response rather than hardcoding fields per game: the same descriptors are what `POST /player/validate` and the `requirements` object of `POST /orders/create` expect. Each descriptor carries a `data_type` (`text`, `number`, `single_select`, `multi_select`) and, for select types, the permitted `select_options`.\n\nRate limit: 5000 requests / 60 s per account, shared across all catalog endpoints.",
+        "parameters": [{ "$ref": "#/components/parameters/CategoryIdPath" }],
+        "responses": {
+          "200": {
+            "description": "The requirement field descriptors for this category.",
+            "headers": { "X-RateLimit-Limit": { "$ref": "#/components/headers/XRateLimitLimit" }, "X-RateLimit-Remaining": { "$ref": "#/components/headers/XRateLimitRemaining" }, "X-RateLimit-Reset": { "$ref": "#/components/headers/XRateLimitReset" } },
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/RequirementListResponse" },
+                "examples": {
+                  "default": {
+                    "summary": "A player ID plus a server selector",
+                    "value": {
+                      "success": true,
+                      "data": [
+                        { "field_name": "player_id", "data_type": "text", "placeholder": "Enter player ID" },
+                        {
+                          "field_name": "server",
+                          "data_type": "single_select",
+                          "placeholder": "Select server",
+                          "select_options": ["Asia", "Europe", "America"]
+                        }
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": {
+            "description": "The category has no player requirements to return right now (`NO_REQUIREMENTS_FOUND`, action `RETRY_LATER`).",
+            "headers": { "X-RateLimit-Limit": { "$ref": "#/components/headers/XRateLimitLimit" }, "X-RateLimit-Remaining": { "$ref": "#/components/headers/XRateLimitRemaining" }, "X-RateLimit-Reset": { "$ref": "#/components/headers/XRateLimitReset" } },
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" },
+                "examples": {
+                  "noRequirements": {
+                    "summary": "NO_REQUIREMENTS_FOUND",
+                    "value": { "success": false, "error": { "code": "NO_REQUIREMENTS_FOUND", "message": "This category has no player requirements.", "action": "NONE", "retryable": false, "retry_after": null } }
+                  }
+                }
+              }
+            }
+          },
+          "429": { "$ref": "#/components/responses/TooManyRequests" },
+          "500": { "$ref": "#/components/responses/InternalError" }
+        }
+      }
+    },
+    "/player/validate": {
+      "post": {
+        "operationId": "validatePlayer",
+        "tags": ["player"],
+        "summary": "Validate a player",
+        "description": "Confirms that a player account exists for the game behind `sub_category_id`, and resolves the player's display name.\n\nShow the returned `player_name` to the buyer before taking payment — confirming the name is the most reliable defence against a top-up delivered to a mistyped account, which is not reversible once fulfilled.\n\nAlongside `sub_category_id` and `player_id`, send whichever additional fields `GET /catalog/category/{categoryId}/requirements` lists for that game (for example `zone_id` or `server`) as top-level keys of the request body.\n\nSome products need no player lookup at all. For those the call succeeds with `validated: false` and `reason: \"NO_PLAYER_VALIDATION_REQUIRED\"` — treat that as a pass, not a failure.\n\n`PLAYER_NOT_FOUND` means the game confirmed the ID does not exist. `PLAYER_CHECK_UNAVAILABLE` (HTTP 503, action `RETRY_LATER`) means the ID could not be checked right now and was **not** rejected — do not tell your customer the ID is wrong; send the same request again after `retry_after` seconds. `PLAYER_BUSY` (HTTP 429, action `RETRY_SOON`) means the same player ID is already being checked.\n\nThis endpoint is metered by your **daily player-check quota**, not by the per-minute buckets the other endpoints use: it sends no `X-RateLimit-*` headers. When the quota is used up the `429` carries it inside `error` (`limit`, `current`, `remaining`, `reset_at`, `reset_in_seconds`) — see `PlayerCheckLimitError`.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/ValidatePlayerRequest" },
+              "examples": {
+                "simple": {
+                  "summary": "Game needing only a player ID",
+                  "value": { "sub_category_id": 999, "player_id": "123456789" }
+                },
+                "withZone": {
+                  "summary": "Game needing a zone",
+                  "value": { "sub_category_id": 1024, "player_id": "123456789", "zone_id": "os_asia" }
+                },
+                "withRequirements": {
+                  "summary": "Game needing an extra requirement field",
+                  "value": { "sub_category_id": 999, "player_id": "123456789", "server": "Asia" }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The player was validated, or the product needs no validation. This route sends no X-RateLimit headers — see the quota note above.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ValidatePlayerResponse" },
+                "examples": {
+                  "validated": {
+                    "summary": "Player found",
+                    "value": {
+                      "success": true,
+                      "data": { "player_id": "123456789", "player_name": "ProGamer99", "region": "Asia" }
+                    }
+                  },
+                  "notRequired": {
+                    "summary": "Product needs no player lookup",
+                    "value": {
+                      "success": true,
+                      "data": { "validated": false, "reason": "NO_PLAYER_VALIDATION_REQUIRED" }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The request was rejected: a missing or invalid field (`details.field` names it), an unknown product, a player ID the game confirmed does not exist, or a player in a region this product cannot be delivered to. `REGION_MISMATCH` also carries the player's own `player_region` and `player_name` inside `error`.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" },
+                "examples": {
+                  "playerNotFound": {
+                    "summary": "PLAYER_NOT_FOUND",
+                    "value": { "success": false, "error": { "code": "PLAYER_NOT_FOUND", "message": "Player ID not found", "action": "FIX_INPUT", "retryable": false, "retry_after": null } }
+                  },
+                  "regionMismatch": {
+                    "summary": "REGION_MISMATCH",
+                    "value": { "success": false, "error": { "code": "REGION_MISMATCH", "message": "This player's region can't receive this product. Choose the product for the player's region.", "action": "CHOOSE_OTHER", "retryable": false, "retry_after": null, "player_region": "BR", "player_name": "ProGamer99" } }
+                  },
+                  "missingField": {
+                    "summary": "MISSING_REQUIRED_FIELD",
+                    "value": { "success": false, "error": { "code": "MISSING_REQUIRED_FIELD", "message": "Required field is missing", "action": "FIX_INPUT", "retryable": false, "retry_after": null, "details": { "field": "zone_id" } } }
+                  },
+                  "invalidField": {
+                    "summary": "INVALID_PARAMETER_FORMAT",
+                    "value": { "success": false, "error": { "code": "INVALID_PARAMETER_FORMAT", "message": "A parameter has an invalid format", "action": "FIX_INPUT", "retryable": false, "retry_after": null, "details": { "field": "player_id" } } }
+                  },
+                  "invalidSubcategory": {
+                    "summary": "INVALID_SUBCATEGORY",
+                    "value": { "success": false, "error": { "code": "INVALID_SUBCATEGORY", "message": "Invalid subcategory ID", "action": "FIX_INPUT", "retryable": false, "retry_after": null } }
+                  }
+                }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "409": {
+            "description": "The product cannot be sold right now (`PRODUCT_UNAVAILABLE`, action `RETRY_LATER`). Try again later, or offer a different product. This route sends no `X-RateLimit-*` headers.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" },
+                "examples": {
+                  "productUnavailable": {
+                    "summary": "PRODUCT_UNAVAILABLE",
+                    "value": {
+                      "success": false,
+                      "error": {
+                        "code": "PRODUCT_UNAVAILABLE",
+                        "message": "This product is temporarily unavailable. Please try again later.",
+                        "action": "RETRY_LATER",
+                        "retryable": true,
+                        "retry_after": null
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Your player-check quota is used up (`RATE_LIMIT_EXCEEDED`, with the quota inside `error`), or the same player ID is already being checked (`PLAYER_BUSY`, action `RETRY_SOON`). `retry_after` and the `Retry-After` header say how long to wait.",
+            "headers": {
+              "Retry-After": { "$ref": "#/components/headers/RetryAfter" }
+            },
+            "content": {
+              "application/json": {
+                "schema": { "anyOf": [{ "$ref": "#/components/schemas/PlayerCheckLimitError" }, { "$ref": "#/components/schemas/Error" }] },
+                "examples": {
+                  "quotaUsedUp": {
+                    "summary": "RATE_LIMIT_EXCEEDED — player-check quota",
+                    "value": {
+                      "success": false,
+                      "error": {
+                        "code": "RATE_LIMIT_EXCEEDED",
+                        "message": "Player validation rate limit exceeded",
+                        "action": "RETRY_LATER",
+                        "retryable": true,
+                        "retry_after": 5400,
+                        "limit": 200,
+                        "current": 200,
+                        "remaining": 0,
+                        "reset_at": 1718496000,
+                        "reset_in_seconds": 5400
+                      }
+                    }
+                  },
+                  "playerBusy": {
+                    "summary": "PLAYER_BUSY",
+                    "value": { "success": false, "error": { "code": "PLAYER_BUSY", "message": "This player ID is already being checked. Retry in a few seconds.", "action": "RETRY_SOON", "retryable": true, "retry_after": 5 } }
+                  }
+                }
+              }
+            }
+          },
+          "500": { "$ref": "#/components/responses/InternalError" },
+          "503": {
+            "description": "The player ID could not be checked right now (`PLAYER_CHECK_UNAVAILABLE`, action `RETRY_LATER`). The ID was not rejected — send the same request again after `retry_after` seconds.",
+            "headers": {
+              "Retry-After": { "$ref": "#/components/headers/RetryAfter" }
+            },
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" },
+                "examples": {
+                  "playerCheckUnavailable": {
+                    "summary": "PLAYER_CHECK_UNAVAILABLE",
+                    "value": { "success": false, "error": { "code": "PLAYER_CHECK_UNAVAILABLE", "message": "Player IDs for this game can't be verified right now. The player ID was not rejected — try again in a few minutes.", "action": "RETRY_LATER", "retryable": true, "retry_after": 60 } }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/orders/create": {
+      "post": {
+        "operationId": "createOrder",
+        "tags": ["orders"],
+        "summary": "Create an order",
+        "description": "Places an order and debits your wallet immediately. Fulfilment then runs asynchronously, so a successful call normally returns `status: \"pending\"` — poll `GET /orders/{orderId}` for the terminal status.\n\n**Idempotency.** You generate `order_id` yourself, and it is the idempotency key. Generate it once, before the first attempt, and reuse the identical UUID for every retry: an `order_id` can create at most one order, so a retry can never charge you twice. If an earlier attempt already created the order, the retry is refused with `DUPLICATE_ORDER` (HTTP 409, action `CHECK_ORDER`) — read the order with `GET /orders/{orderId}` instead of creating another. Never generate a fresh UUID inside a retry loop.\n\n**Price protection.** Send `expected_unit_price` (from `GET /catalog/subcategory/{itemId}/price`). If the live price has risen above it, the order is rejected with `PRICE_INCREASED` rather than charging more than you quoted your customer.\n\n**Errors.** Every refusal carries `action`. `INTERNAL_ERROR` is safe to retry with the same `order_id`. `PLAYER_CHECK_UNAVAILABLE` (HTTP 503) means the player ID could not be checked and was not rejected; `PRODUCT_UNAVAILABLE` (HTTP 409) means the product cannot be sold right now; `PRICING_UPDATING` (HTTP 409) means its price is being refreshed — send the same request again after `retry_after` seconds.\n\n**Response shape.** This operation is the one place where the payload is wrapped twice: the order object sits at `data.data`, not `data`. This is a known quirk of the live API and is documented here so generated clients read the right path.\n\nRate limit: 5000 requests / 60 s per account.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/CreateOrderRequest" },
+              "examples": {
+                "default": {
+                  "summary": "Single unit with price protection",
+                  "value": {
+                    "order_id": "01912345-6789-7abc-8def-0123456789ab",
+                    "sub_category_id": 999,
+                    "quantity": 1,
+                    "requirements": { "player_id": "123456789", "server": "Asia" },
+                    "expected_unit_price": "0.950000"
+                  }
+                },
+                "multiUnit": {
+                  "summary": "Multiple units, no price protection",
+                  "value": {
+                    "order_id": "01912345-6789-7abc-8def-0123456789ac",
+                    "sub_category_id": 999,
+                    "quantity": 5,
+                    "requirements": { "player_id": "123456789" }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "The order was accepted and your wallet was debited.",
+            "headers": { "X-RateLimit-Limit": { "$ref": "#/components/headers/XRateLimitLimit" }, "X-RateLimit-Remaining": { "$ref": "#/components/headers/XRateLimitRemaining" }, "X-RateLimit-Reset": { "$ref": "#/components/headers/XRateLimitReset" } },
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/CreateOrderResponse" },
+                "examples": {
+                  "pending": {
+                    "summary": "Accepted, awaiting fulfilment",
+                    "value": {
+                      "success": true,
+                      "data": {
+                        "success": true,
+                        "data": {
+                          "order_id": "01912345-6789-7abc-8def-0123456789ab",
+                          "status": "pending",
+                          "player_id": "123456789",
+                          "player_name": "ProGamer99",
+                          "subcategory_name": "FF 100 Diamonds",
+                          "quantity": 1,
+                          "charged_amount": "0.950000",
+                          "currency": "USD",
+                          "created_at": "2024-06-15T12:00:00Z",
+                          "completed_at": null
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The order was rejected. See `error.code` and `error.action`.",
+            "headers": { "X-RateLimit-Limit": { "$ref": "#/components/headers/XRateLimitLimit" }, "X-RateLimit-Remaining": { "$ref": "#/components/headers/XRateLimitRemaining" }, "X-RateLimit-Reset": { "$ref": "#/components/headers/XRateLimitReset" } },
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" },
+                "examples": {
+                  "insufficientBalance": {
+                    "summary": "INSUFFICIENT_BALANCE",
+                    "value": { "success": false, "error": { "code": "INSUFFICIENT_BALANCE", "message": "Insufficient balance", "action": "TOP_UP", "retryable": false, "retry_after": null } }
+                  },
+                  "priceIncreased": {
+                    "summary": "PRICE_INCREASED",
+                    "value": { "success": false, "error": { "code": "PRICE_INCREASED", "message": "Price has increased since you last checked", "action": "FIX_INPUT", "retryable": false, "retry_after": null, "details": { "current_unit_price": "0.980000", "expected_unit_price": "0.950000" } } }
+                  },
+                  "outOfStock": {
+                    "summary": "OUT_OF_STOCK",
+                    "value": { "success": false, "error": { "code": "OUT_OF_STOCK", "message": "Item is out of stock", "action": "RETRY_LATER", "retryable": true, "retry_after": null } }
+                  },
+                  "playerNotFound": {
+                    "summary": "PLAYER_NOT_FOUND",
+                    "value": { "success": false, "error": { "code": "PLAYER_NOT_FOUND", "message": "Player ID not found", "action": "FIX_INPUT", "retryable": false, "retry_after": null } }
+                  },
+                  "regionMismatch": {
+                    "summary": "REGION_MISMATCH",
+                    "value": { "success": false, "error": { "code": "REGION_MISMATCH", "message": "This player's region can't receive this product. Choose the product for the player's region.", "action": "CHOOSE_OTHER", "retryable": false, "retry_after": null, "player_region": "BR", "player_name": "ProGamer99" } }
+                  },
+                  "offerNotFound": {
+                    "summary": "OFFER_NOT_FOUND",
+                    "value": { "success": false, "error": { "code": "OFFER_NOT_FOUND", "message": "This offer is not available for this player account.", "action": "CHOOSE_OTHER", "retryable": false, "retry_after": null } }
+                  },
+                  "missingField": {
+                    "summary": "MISSING_REQUIRED_FIELD",
+                    "value": { "success": false, "error": { "code": "MISSING_REQUIRED_FIELD", "message": "Required field is missing", "action": "FIX_INPUT", "retryable": false, "retry_after": null, "details": { "field": "player_id" } } }
+                  },
+                  "invalidUuid": {
+                    "summary": "INVALID_UUID_FORMAT",
+                    "value": { "success": false, "error": { "code": "INVALID_UUID_FORMAT", "message": "Invalid UUID format", "action": "FIX_INPUT", "retryable": false, "retry_after": null } }
+                  }
+                }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "409": { "$ref": "#/components/responses/Conflict" },
+          "429": { "$ref": "#/components/responses/TooManyRequests" },
+          "500": {
+            "description": "The order could not be completed. Send the same request again with the same `order_id` after `retry_after` seconds — if the order was in fact created, the retry answers `DUPLICATE_ORDER` instead of charging twice.",
+            "headers": {
+              "Retry-After": { "$ref": "#/components/headers/RetryAfter" }
+            },
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" },
+                "examples": {
+                  "internal": {
+                    "summary": "INTERNAL_ERROR",
+                    "value": { "success": false, "error": { "code": "INTERNAL_ERROR", "message": "The order could not be completed. Retry with the same order_id.", "action": "RETRY_LATER", "retryable": true, "retry_after": 30 } }
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The player ID could not be checked right now (`PLAYER_CHECK_UNAVAILABLE`, action `RETRY_LATER`). The ID was not rejected — send the same request again with the same `order_id` after `retry_after` seconds.",
+            "headers": {
+              "Retry-After": { "$ref": "#/components/headers/RetryAfter" }
+            },
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" },
+                "examples": {
+                  "playerCheckUnavailable": {
+                    "summary": "PLAYER_CHECK_UNAVAILABLE",
+                    "value": { "success": false, "error": { "code": "PLAYER_CHECK_UNAVAILABLE", "message": "Player IDs for this game can't be verified right now. The player ID was not rejected — try again in a few minutes.", "action": "RETRY_LATER", "retryable": true, "retry_after": 60 } }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/orders/batch": {
+      "post": {
+        "operationId": "batchGetOrders",
+        "tags": ["orders"],
+        "summary": "Batch get orders",
+        "description": "Looks up as many as 50 orders in one call. IDs that do not resolve are returned in `not_found` rather than failing the whole request.\n\nPrefer this over polling `GET /orders/{orderId}` in a loop: it is one request instead of fifty and it is the intended way to reconcile a queue of pending orders.\n\nRate limit: 2 requests / 60 s per account.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/BatchOrdersRequest" },
+              "examples": {
+                "default": {
+                  "summary": "Two order IDs",
+                  "value": {
+                    "order_ids": [
+                      "01912345-6789-7abc-8def-0123456789ab",
+                      "01912345-6789-7abc-8def-0123456789ac"
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Resolved orders, plus the IDs that did not match.",
+            "headers": { "X-RateLimit-Limit": { "$ref": "#/components/headers/XRateLimitLimit" }, "X-RateLimit-Remaining": { "$ref": "#/components/headers/XRateLimitRemaining" }, "X-RateLimit-Reset": { "$ref": "#/components/headers/XRateLimitReset" } },
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/BatchOrdersResponse" },
+                "examples": {
+                  "default": {
+                    "summary": "One found, one missing",
+                    "value": {
+                      "success": true,
+                      "data": {
+                        "orders": [
+                          {
+                            "order_id": "01912345-6789-7abc-8def-0123456789ab",
+                            "status": "completed",
+                            "player_id": "123456789",
+                            "player_name": "ProGamer99",
+                            "subcategory_name": "FF 100 Diamonds",
+                            "quantity": 1,
+                            "charged_amount": "0.950000",
+                            "currency": "USD",
+                            "created_at": "2024-06-15T12:00:00Z",
+                            "completed_at": "2024-06-15T12:00:05Z"
+                          }
+                        ],
+                        "not_found": ["01912345-6789-7abc-8def-0123456789ac"]
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The `order_ids` array was missing, empty, malformed, too long, or held an ID that is not a UUID.",
+            "headers": { "X-RateLimit-Limit": { "$ref": "#/components/headers/XRateLimitLimit" }, "X-RateLimit-Remaining": { "$ref": "#/components/headers/XRateLimitRemaining" }, "X-RateLimit-Reset": { "$ref": "#/components/headers/XRateLimitReset" } },
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" },
+                "examples": {
+                  "tooMany": {
+                    "summary": "TOO_MANY_ORDER_IDS",
+                    "value": { "success": false, "error": { "code": "TOO_MANY_ORDER_IDS", "message": "Maximum 50 order IDs allowed per request", "action": "FIX_INPUT", "retryable": false, "retry_after": null } }
+                  },
+                  "empty": {
+                    "summary": "EMPTY_ORDER_IDS",
+                    "value": { "success": false, "error": { "code": "EMPTY_ORDER_IDS", "message": "order_ids array cannot be empty", "action": "FIX_INPUT", "retryable": false, "retry_after": null } }
+                  },
+                  "malformed": {
+                    "summary": "INVALID_ORDER_IDS_FORMAT",
+                    "value": { "success": false, "error": { "code": "INVALID_ORDER_IDS_FORMAT", "message": "order_ids must be an array of UUIDs", "action": "FIX_INPUT", "retryable": false, "retry_after": null } }
+                  }
+                }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "429": { "$ref": "#/components/responses/TooManyRequests" },
+          "500": { "$ref": "#/components/responses/InternalError" }
+        }
+      }
+    },
+    "/orders": {
+      "get": {
+        "operationId": "listOrders",
+        "tags": ["orders"],
+        "summary": "List orders",
+        "description": "Returns your orders newest-first, with pagination and optional status and date filters.\n\nVoucher codes are deliberately omitted from this view for performance — fetch a single order with `GET /orders/{orderId}` when you need them.\n\nRate limit: 2 requests / 60 s per account.",
+        "parameters": [
+          { "$ref": "#/components/parameters/Page" },
+          { "$ref": "#/components/parameters/Limit" },
+          { "$ref": "#/components/parameters/StatusFilter" },
+          { "$ref": "#/components/parameters/CreatedAfter" },
+          { "$ref": "#/components/parameters/CreatedBefore" }
+        ],
+        "responses": {
+          "200": {
+            "description": "A page of orders.",
+            "headers": { "X-RateLimit-Limit": { "$ref": "#/components/headers/XRateLimitLimit" }, "X-RateLimit-Remaining": { "$ref": "#/components/headers/XRateLimitRemaining" }, "X-RateLimit-Reset": { "$ref": "#/components/headers/XRateLimitReset" } },
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/OrderListResponse" },
+                "examples": {
+                  "default": {
+                    "summary": "One order on page 1",
+                    "value": {
+                      "success": true,
+                      "data": {
+                        "orders": [
+                          {
+                            "order_id": "01912345-6789-7abc-8def-0123456789ab",
+                            "status": "completed",
+                            "player_id": "123456789",
+                            "player_name": "ProGamer99",
+                            "subcategory_name": "FF 100 Diamonds",
+                            "quantity": 1,
+                            "charged_amount": "0.950000",
+                            "currency": "USD",
+                            "created_at": "2024-06-15T12:00:00Z",
+                            "completed_at": "2024-06-15T12:00:05Z"
+                          }
+                        ],
+                        "pagination": { "page": 1, "limit": 50, "total": 1, "totalPages": 1 }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "429": { "$ref": "#/components/responses/TooManyRequests" },
+          "500": { "$ref": "#/components/responses/InternalError" }
+        }
+      }
+    },
+    "/orders/{orderId}": {
+      "get": {
+        "operationId": "getOrder",
+        "tags": ["orders"],
+        "summary": "Get order status",
+        "description": "Returns the current status and full detail of one order, including voucher codes once fulfilment has produced them and a per-item breakdown for multi-unit orders.\n\nA multi-unit order can end `partial`: some units delivered, others refunded. Read `sub_transactions` and `sub_transaction_summary` to see exactly which: each unit is `pending`, `completed` or `refunded`, and its `id` is its position in the order (1…n).\n\nRate limit: 3 requests / 60 s per account **per order ID**. Poll on an interval rather than in a tight loop, and use `POST /orders/batch` when tracking many orders.",
+        "parameters": [{ "$ref": "#/components/parameters/OrderIdPath" }],
+        "responses": {
+          "200": {
+            "description": "The order.",
+            "headers": { "X-RateLimit-Limit": { "$ref": "#/components/headers/XRateLimitLimit" }, "X-RateLimit-Remaining": { "$ref": "#/components/headers/XRateLimitRemaining" }, "X-RateLimit-Reset": { "$ref": "#/components/headers/XRateLimitReset" } },
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/OrderResponse" },
+                "examples": {
+                  "completedTopup": {
+                    "summary": "Completed direct top-up",
+                    "value": {
+                      "success": true,
+                      "data": {
+                        "order_id": "01912345-6789-7abc-8def-0123456789ab",
+                        "status": "completed",
+                        "player_id": "123456789",
+                        "player_name": "ProGamer99",
+                        "subcategory_name": "FF 100 Diamonds",
+                        "quantity": 1,
+                        "charged_amount": "0.950000",
+                        "currency": "USD",
+                        "created_at": "2024-06-15T12:00:00Z",
+                        "completed_at": "2024-06-15T12:00:05Z",
+                        "sub_transactions": [
+                          {
+                            "id": 1,
+                            "status": "completed",
+                            "player_id": "123456789",
+                            "player_name": "ProGamer99",
+                            "amount": "0.950000",
+                            "created_at": "2024-06-15T12:00:00Z",
+                            "completed_at": "2024-06-15T12:00:05Z",
+                            "retry_count": 0,
+                            "max_retries": 0
+                          }
+                        ],
+                        "sub_transaction_summary": {
+                          "total": 1,
+                          "completed": 1,
+                          "failed": 0,
+                          "pending": 0,
+                          "processing": 0,
+                          "retrying": 0,
+                          "refunded": 0
+                        }
+                      }
+                    }
+                  },
+                  "partialTopup": {
+                    "summary": "Partial direct top-up — one unit delivered, one refunded",
+                    "value": {
+                      "success": true,
+                      "data": {
+                        "order_id": "01912345-6789-7abc-8def-0123456789ae",
+                        "status": "partial",
+                        "player_id": "123456789",
+                        "player_name": "ProGamer99",
+                        "subcategory_name": "FF 100 Diamonds",
+                        "quantity": 2,
+                        "charged_amount": "1.900000",
+                        "currency": "USD",
+                        "created_at": "2024-06-15T12:00:00Z",
+                        "completed_at": null,
+                        "sub_transactions": [
+                          {
+                            "id": 1,
+                            "status": "completed",
+                            "player_id": "123456789",
+                            "player_name": "ProGamer99",
+                            "amount": "0.950000",
+                            "created_at": "2024-06-15T12:00:00Z",
+                            "completed_at": "2024-06-15T12:00:05Z",
+                            "retry_count": 0,
+                            "max_retries": 0
+                          },
+                          {
+                            "id": 2,
+                            "status": "refunded",
+                            "player_id": "123456789",
+                            "player_name": "ProGamer99",
+                            "amount": "0.950000",
+                            "created_at": "2024-06-15T12:00:00Z",
+                            "completed_at": "2024-06-15T12:04:10Z",
+                            "retry_count": 0,
+                            "max_retries": 0
+                          }
+                        ],
+                        "sub_transaction_summary": {
+                          "total": 2,
+                          "completed": 1,
+                          "failed": 0,
+                          "pending": 0,
+                          "processing": 0,
+                          "retrying": 0,
+                          "refunded": 1
+                        }
+                      }
+                    }
+                  },
+                  "completedVoucher": {
+                    "summary": "Completed voucher order",
+                    "value": {
+                      "success": true,
+                      "data": {
+                        "order_id": "01912345-6789-7abc-8def-0123456789ad",
+                        "status": "completed",
+                        "player_id": "",
+                        "player_name": null,
+                        "subcategory_name": "Sample Gift Card 10 USD",
+                        "quantity": 1,
+                        "charged_amount": "9.500000",
+                        "currency": "USD",
+                        "created_at": "2024-06-15T12:00:00Z",
+                        "completed_at": "2024-06-15T12:00:09Z",
+                        "vouchers": [
+                          {
+                            "code": "XXXX-XXXX-XXXX-XXXX",
+                            "serial_number": "SN0000000000",
+                            "expiry_date": "2026-12-31T00:00:00Z"
+                          }
+                        ]
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The order ID is not a UUID.",
+            "headers": { "X-RateLimit-Limit": { "$ref": "#/components/headers/XRateLimitLimit" }, "X-RateLimit-Remaining": { "$ref": "#/components/headers/XRateLimitRemaining" }, "X-RateLimit-Reset": { "$ref": "#/components/headers/XRateLimitReset" } },
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" },
+                "examples": {
+                  "invalidUuid": {
+                    "summary": "INVALID_UUID_FORMAT",
+                    "value": { "success": false, "error": { "code": "INVALID_UUID_FORMAT", "message": "Invalid UUID format", "action": "FIX_INPUT", "retryable": false, "retry_after": null } }
+                  }
+                }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": {
+            "description": "No order with that ID belongs to your account.",
+            "headers": { "X-RateLimit-Limit": { "$ref": "#/components/headers/XRateLimitLimit" }, "X-RateLimit-Remaining": { "$ref": "#/components/headers/XRateLimitRemaining" }, "X-RateLimit-Reset": { "$ref": "#/components/headers/XRateLimitReset" } },
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" },
+                "examples": {
+                  "notFound": {
+                    "summary": "ORDER_NOT_FOUND",
+                    "value": { "success": false, "error": { "code": "ORDER_NOT_FOUND", "message": "Order not found", "action": "FIX_INPUT", "retryable": false, "retry_after": null } }
+                  }
+                }
+              }
+            }
+          },
+          "429": { "$ref": "#/components/responses/TooManyRequests" },
+          "500": { "$ref": "#/components/responses/InternalError" }
+        }
+      }
+    },
+    "/account": {
+      "get": {
+        "operationId": "getAccount",
+        "tags": ["account"],
+        "summary": "Get account info",
+        "description": "Returns the authenticated account's email and current wallet balance.\n\nThis is the cheapest way to confirm a newly issued API key works end to end, and to check funds before submitting a batch of orders.\n\n**Response shape.** This operation returns its payload under `account`, not under the usual `data` envelope.\n\nRate limit: 60 requests / 60 s per account.",
+        "responses": {
+          "200": {
+            "description": "The authenticated account.",
+            "headers": { "X-RateLimit-Limit": { "$ref": "#/components/headers/XRateLimitLimit" }, "X-RateLimit-Remaining": { "$ref": "#/components/headers/XRateLimitRemaining" }, "X-RateLimit-Reset": { "$ref": "#/components/headers/XRateLimitReset" } },
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/AccountResponse" },
+                "examples": {
+                  "default": {
+                    "summary": "Account with a funded wallet",
+                    "value": {
+                      "success": true,
+                      "account": { "email": "partner@example.com", "wallet": "1250.500000" }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "429": { "$ref": "#/components/responses/TooManyRequests" },
+          "500": { "$ref": "#/components/responses/InternalError" }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "ApiKeyAuth": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "Authorization",
+        "description": "API key issued from the **API Access** panel of your reseller dashboard, sent on every request as:\n\n```\nAuthorization: Bearer <keyId>.<secret>\n```\n\nThe credential has two parts. `keyId` is public and identifies which key you are presenting; `secret` is the confidential half. Only a keyed HMAC digest of the secret is stored server-side, so the secret itself cannot be read back or recovered by anyone — if it is lost, regenerate the key. Verification is a constant-time comparison against that digest.\n\nBecause the whole credential travels in a header, always send it over HTTPS from a server you control. Never embed it in browser JavaScript, a mobile app bundle, or a public repository; anyone holding it can spend your wallet balance. Rotate immediately if exposure is suspected — regenerating a key invalidates the old one at once.\n\nEach key may optionally carry an IP allowlist. When one is configured, requests from any other source address are rejected with `IP_NOT_ALLOWED`, which is a cheap and effective second factor for server-to-server integrations."
+      }
+    },
+    "headers": {
+      "XRateLimitLimit": {
+        "description": "Requests permitted per window for the rate-limit bucket this endpoint belongs to.",
+        "schema": { "type": "integer", "minimum": 0 },
+        "example": 80
+      },
+      "XRateLimitRemaining": {
+        "description": "Requests still available in the current window. Watch this and back off before it reaches zero.",
+        "schema": { "type": "integer", "minimum": 0 },
+        "example": 79
+      },
+      "XRateLimitReset": {
+        "description": "Unix epoch seconds at which the current window resets.",
+        "schema": { "type": "integer", "minimum": 0 },
+        "example": 1718452860
+      },
+      "RetryAfter": {
+        "description": "Seconds to wait before sending the same request again. Sent whenever the error body's `retry_after` is set.",
+        "schema": { "type": "integer", "minimum": 0 },
+        "example": 30
+      }
+    },
+    "parameters": {
+      "ForUi": {
+        "name": "for_ui",
+        "in": "query",
+        "required": false,
+        "description": "Set to `true` to include `image_url` on each returned record. Omit it if you render your own artwork — the payload is smaller without it.",
+        "schema": { "type": "boolean", "default": false },
+        "example": true
+      },
+      "Locale": {
+        "name": "locale",
+        "in": "query",
+        "required": false,
+        "description": "Language for the `description` field. Falls back to English when a translation is missing or the value is unrecognised.",
+        "schema": {
+          "type": "string",
+          "default": "en"
+        },
+        "example": "fr"
+      },
+      "BigCategoryIdFilter": {
+        "name": "bigCategoryId",
+        "in": "query",
+        "required": false,
+        "description": "Return only categories belonging to this big category.",
+        "schema": { "type": "integer", "format": "int64", "minimum": 1 },
+        "example": 1
+      },
+      "CategoryIdFilter": {
+        "name": "categoryId",
+        "in": "query",
+        "required": false,
+        "description": "Return only subcategories belonging to this category.",
+        "schema": { "type": "integer", "format": "int64", "minimum": 1 },
+        "example": 12
+      },
+      "ItemIdPath": {
+        "name": "itemId",
+        "in": "path",
+        "required": true,
+        "description": "The `item_id` of the subcategory, as returned by `GET /catalog/subcategories`.",
+        "schema": { "type": "integer", "format": "int64", "minimum": 1 },
+        "example": 999
+      },
+      "CategoryIdPath": {
+        "name": "categoryId",
+        "in": "path",
+        "required": true,
+        "description": "The category ID whose requirement fields you want.",
+        "schema": { "type": "integer", "format": "int64", "minimum": 1 },
+        "example": 12
+      },
+      "OrderIdPath": {
+        "name": "orderId",
+        "in": "path",
+        "required": true,
+        "description": "The UUID you supplied as `order_id` when creating the order.",
+        "schema": { "type": "string", "format": "uuid" },
+        "example": "01912345-6789-7abc-8def-0123456789ab"
+      },
+      "Page": {
+        "name": "page",
+        "in": "query",
+        "required": false,
+        "description": "1-based page number.",
+        "schema": { "type": "integer", "minimum": 1, "default": 1 },
+        "example": 1
+      },
+      "Limit": {
+        "name": "limit",
+        "in": "query",
+        "required": false,
+        "description": "Results per page.",
+        "schema": { "type": "integer", "minimum": 1, "maximum": 100, "default": 50 },
+        "example": 50
+      },
+      "StatusFilter": {
+        "name": "status",
+        "in": "query",
+        "required": false,
+        "description": "Return only orders in this status.",
+        "schema": { "type": "string", "enum": ["pending", "completed", "refunded", "partial"] },
+        "example": "completed"
+      },
+      "CreatedAfter": {
+        "name": "created_after",
+        "in": "query",
+        "required": false,
+        "description": "Return only orders created at or after this ISO 8601 instant.",
+        "schema": { "type": "string", "format": "date-time" },
+        "example": "2024-01-01T00:00:00Z"
+      },
+      "CreatedBefore": {
+        "name": "created_before",
+        "in": "query",
+        "required": false,
+        "description": "Return only orders created at or before this ISO 8601 instant.",
+        "schema": { "type": "string", "format": "date-time" },
+        "example": "2024-12-31T23:59:59Z"
+      }
+    },
+    "schemas": {
+      "Error": {
+        "type": "object",
+        "title": "Error",
+        "description": "The single error shape used by every endpoint. Branch on `error.code` (or `error.action` for a code you do not recognise); `error.message` is human-facing and may be reworded without notice.",
+        "required": ["success", "error"],
+        "properties": {
+          "success": { "type": "boolean", "const": false },
+          "error": {
+            "type": "object",
+            "required": ["code", "message", "action", "retryable", "retry_after"],
+            "properties": {
+              "code": { "type": "string", "description": "Stable machine-readable identifier. The full catalog is documented under the **errors** tag and in the root `x-error-catalog` extension. For a code your integration does not recognise, act on `action`.", "examples": ["INSUFFICIENT_BALANCE", "PLAYER_NOT_FOUND", "RATE_LIMIT_EXCEEDED"] },
+              "message": { "type": "string", "description": "Human-readable explanation. Do not parse.", "examples": ["Insufficient balance"] },
+              "action": { "type": "string", "enum": ["FIX_INPUT", "RETRY_SOON", "RETRY_LATER", "TOP_UP", "CHOOSE_OTHER", "CONTACT_SUPPORT", "CHECK_ORDER", "SIGN_IN"], "description": "What to do next: `FIX_INPUT` correct the request and send it again; `RETRY_SOON` send the same request again after `retry_after` seconds; `RETRY_LATER` temporarily unavailable, send it again later; `TOP_UP` top up your wallet first; `CHOOSE_OTHER` pick another product for this player; `CONTACT_SUPPORT` sending it again will not help; `CHECK_ORDER` the order may already exist, read it before creating another; `SIGN_IN` the credentials are not accepted.", "examples": ["TOP_UP"] },
+              "retryable": { "type": "boolean", "description": "`true` exactly when `action` is `RETRY_SOON` or `RETRY_LATER` — the same request may succeed later.", "examples": [false] },
+              "retry_after": { "type": ["integer", "null"], "minimum": 0, "description": "Seconds to wait before sending the same request again, or `null` when there is no wait to report. Whenever it is set, the response also carries a `Retry-After` header with the same value.", "examples": [null, 60] },
+              "details": { "description": "Optional structured context about your own request — for example `details.field` names the input to correct. Present only on some errors; its shape varies by code." }
+            }
+          }
+        }
+      },
+      "RateLimitError": {
+        "type": "object",
+        "title": "RateLimitError",
+        "description": "The `429` body when an endpoint's rate limit is exceeded: the standard error envelope, with the bucket state in `details`. `error.retry_after` and the `Retry-After` header both carry the seconds until the window resets.",
+        "required": ["success", "error"],
+        "properties": {
+          "success": { "type": "boolean", "const": false },
+          "error": {
+            "type": "object",
+            "required": ["code", "message", "action", "retryable", "retry_after"],
+            "properties": {
+              "code": { "type": "string", "const": "RATE_LIMIT_EXCEEDED" },
+              "message": { "type": "string", "examples": ["Rate limit exceeded. Try again after retry_after seconds."] },
+              "action": { "type": "string", "const": "RETRY_LATER" },
+              "retryable": { "type": "boolean", "const": true },
+              "retry_after": { "type": "integer", "minimum": 0, "description": "Seconds until the window resets. Also sent as the `Retry-After` header.", "examples": [45] },
+              "details": {
+                "type": "object",
+                "properties": {
+                  "limit": { "type": "integer", "description": "Requests allowed per window.", "examples": [80] },
+                  "remaining": { "type": "integer", "description": "Always 0 in this response.", "examples": [0] },
+                  "retry_after": { "type": "integer", "description": "Same value as `error.retry_after`.", "examples": [45] },
+                  "window_seconds": { "type": "integer", "description": "Length of the rate-limit window.", "examples": [60] }
+                }
+              }
+            }
+          }
+        }
+      },
+      "PlayerCheckLimitError": {
+        "type": "object",
+        "title": "PlayerCheckLimitError",
+        "description": "The `429` body of `POST /player/validate` when your player-check quota is used up. The standard error envelope, plus the quota itself directly inside `error` (`limit`, `current`, `remaining`, `reset_at`, `reset_in_seconds`) — that placement is kept so existing integrations keep reading it. `retry_after` and the `Retry-After` header carry the seconds until the quota resets.",
+        "required": ["success", "error"],
+        "properties": {
+          "success": { "type": "boolean", "const": false },
+          "error": {
+            "type": "object",
+            "required": ["code", "message", "action", "retryable", "retry_after"],
+            "properties": {
+              "code": { "type": "string", "const": "RATE_LIMIT_EXCEEDED" },
+              "message": { "type": "string", "examples": ["Player validation rate limit exceeded"] },
+              "action": { "type": "string", "const": "RETRY_LATER" },
+              "retryable": { "type": "boolean", "const": true },
+              "retry_after": { "type": "integer", "minimum": 0, "description": "Seconds until the quota resets. Also sent as the `Retry-After` header.", "examples": [5400] },
+              "limit": { "type": "integer", "description": "Player checks allowed per day.", "examples": [200] },
+              "current": { "type": "integer", "description": "Player checks already used in the current day.", "examples": [200] },
+              "remaining": { "type": "integer", "description": "Always 0 in this response.", "examples": [0] },
+              "reset_at": { "type": "integer", "description": "Unix epoch seconds at which the quota resets (next midnight UTC).", "examples": [1718496000] },
+              "reset_in_seconds": { "type": "integer", "description": "Seconds until the quota resets.", "examples": [5400] }
+            }
+          }
+        }
+      },
+      "BigCategory": {
+        "type": "object",
+        "title": "BigCategory",
+        "description": "A top-level grouping such as Mobile Games or Gift Cards.",
+        "required": ["id", "name"],
+        "properties": {
+          "id": { "type": "integer", "format": "int64", "description": "Pass as `bigCategoryId` to filter categories.", "examples": [1] },
+          "name": { "type": "string", "examples": ["Mobile Games"] },
+          "description": { "type": ["string", "null"], "description": "Localised when `locale` is supplied.", "examples": ["Popular mobile game top-ups"] },
+          "image_url": { "type": ["string", "null"], "description": "Present only when `for_ui=true`.", "examples": ["https://shop2topup.com/api/public/images/big-category-1.webp"] }
+        }
+      },
+      "Category": {
+        "type": "object",
+        "title": "Category",
+        "description": "A single game or brand.",
+        "required": ["id", "name", "big_category_id"],
+        "properties": {
+          "id": { "type": "integer", "format": "int64", "description": "Pass as `categoryId` to filter subcategories, or to fetch requirements.", "examples": [12] },
+          "name": { "type": "string", "examples": ["Free Fire"] },
+          "description": { "type": ["string", "null"], "examples": ["Garena Free Fire diamonds"] },
+          "image_url": { "type": ["string", "null"], "description": "Present only when `for_ui=true`." },
+          "big_category_id": { "type": "integer", "format": "int64", "examples": [1] },
+          "big_category_name": { "type": ["string", "null"], "examples": ["Mobile Games"] }
+        }
+      },
+      "Subcategory": {
+        "type": "object",
+        "title": "Subcategory",
+        "description": "One purchasable denomination. `item_id` is the public identifier used everywhere else in this API — order creation, price lookup and player validation all take `item_id`.",
+        "required": ["item_id", "name", "category_id", "price", "product_type", "in_stock"],
+        "properties": {
+          "id": { "type": "integer", "format": "int64", "deprecated": true, "description": "Deprecated: always equals `item_id` — read `item_id` instead. Kept only so existing integrations keep parsing; it will be removed.", "examples": [999] },
+          "item_id": { "type": "integer", "format": "int64", "description": "Public product identifier. Send this as `sub_category_id` when validating a player or creating an order, and as `itemId` when reading a price.", "examples": [999] },
+          "name": { "type": "string", "examples": ["FF 100 Diamonds"] },
+          "description": { "type": ["string", "null"], "examples": ["100 Free Fire Diamonds"] },
+          "image_url": { "type": ["string", "null"], "description": "Present only when the catalog row has artwork." },
+          "category_id": { "type": "integer", "format": "int64", "examples": [12] },
+          "category_name": { "type": ["string", "null"], "examples": ["Free Fire"] },
+          "price": { "type": "number", "description": "Your account's current unit price in USD. Indicative only — read `GET /catalog/subcategory/{itemId}/price` for the authoritative six-decimal value before ordering.", "examples": [0.95] },
+          "in_stock": { "type": "boolean", "description": "`true` when the product can be ordered right now, `false` when it is out of stock. Refreshed about once a minute, and present even when prices are locked. A guide for your shop, not a reservation: the order is checked again when you place it and answers `OUT_OF_STOCK` if the product sold out in the meantime.", "examples": [true] },
+          "product_type": { "type": "string", "enum": ["topup", "voucher"], "description": "`topup` is a direct top-up to a player account; `voucher` delivers a code. This changes what an order returns, not how you place it.", "examples": ["topup"] },
+          "fulfillment_type": { "type": "string", "enum": ["api", "voucher"], "deprecated": true, "description": "Deprecated: repeats `product_type` — `api` for a top-up, `voucher` for a product that delivers a code. Kept only so existing integrations keep parsing; it will be removed.", "examples": ["api"] },
+          "returns_voucher": { "type": "boolean", "deprecated": true, "description": "Deprecated: `true` exactly when `product_type` is `voucher`. Kept only so existing integrations keep parsing; it will be removed.", "examples": [false] },
+          "conditions": { "type": "object", "description": "Optional product constraints. Empty object when none apply.", "additionalProperties": true }
+        }
+      },
+      "SubcategoryPrice": {
+        "type": "object",
+        "title": "SubcategoryPrice",
+        "description": "The authoritative, account-specific price for one item at a point in time.",
+        "required": ["item_id", "unit_price", "currency", "in_stock"],
+        "properties": {
+          "item_id": { "type": "integer", "format": "int64", "examples": [999] },
+          "item_name": { "type": "string", "examples": ["FF 100 Diamonds"] },
+          "unit_price": { "type": "string", "description": "What your wallet is charged per unit, as a six-decimal USD string. Pass this value as `expected_unit_price` when creating the order. Parse with a decimal type, never a float.", "examples": ["0.950000"] },
+          "currency": { "type": "string", "const": "USD" },
+          "original_price": { "type": "string", "description": "Undiscounted list price, six-decimal USD string.", "examples": ["0.990000"] },
+          "discount_applied": { "type": "number", "description": "Absolute USD reduction from `original_price`. `0` when no discount applies.", "examples": [0.04] },
+          "pricing_level_id": { "type": "null", "deprecated": true, "description": "Deprecated: always `null`. Kept only so existing integrations keep parsing; it will be removed.", "examples": [null] },
+          "in_stock": { "type": "boolean", "description": "Same flag as `in_stock` on `GET /catalog/subcategories`: `true` when the item can be ordered right now. Refreshed about once a minute; the order is checked again when you place it.", "examples": [true] },
+          "timestamp": { "type": "string", "format": "date-time", "description": "When this price was computed.", "examples": ["2024-06-15T12:00:00Z"] }
+        }
+      },
+      "RequirementField": {
+        "type": "object",
+        "title": "RequirementField",
+        "description": "One field a game needs in order to identify a player. Render your checkout form from these descriptors instead of hardcoding fields per game.",
+        "required": ["field_name", "data_type"],
+        "properties": {
+          "field_name": { "type": "string", "description": "The key to send in `requirements` (order creation) or at the top level of the player-validation body.", "examples": ["player_id", "zone_id", "server"] },
+          "data_type": { "type": "string", "enum": ["text", "number", "single_select", "multi_select"], "examples": ["text"] },
+          "placeholder": { "type": "string", "description": "Suggested input hint. May be empty.", "examples": ["Enter player ID"] },
+          "select_options": { "type": "array", "description": "Allowed values. Present only for `single_select` and `multi_select`.", "items": { "type": "string" }, "examples": [["Asia", "Europe", "America"]] }
+        }
+      },
+      "Player": {
+        "type": "object",
+        "title": "Player",
+        "description": "A validated player account. Show `player_name` to the buyer for confirmation before charging.",
+        "required": ["player_id", "player_name"],
+        "properties": {
+          "player_id": { "type": "string", "examples": ["123456789"] },
+          "player_name": { "type": "string", "description": "In-game display name resolved from the game's own systems — never echoed from your input.", "examples": ["ProGamer99"] },
+          "region": { "type": "string", "description": "Resolved region, when the game exposes one.", "examples": ["Asia"] },
+          "zone_id": { "type": "string", "description": "Resolved zone or server, when the game uses them.", "examples": ["os_asia"] }
+        }
+      },
+      "PlayerValidationSkipped": {
+        "type": "object",
+        "title": "PlayerValidationSkipped",
+        "description": "Returned instead of a player when the product does not require a player lookup. This is a success, not a failure — proceed to order creation.",
+        "required": ["validated", "reason"],
+        "properties": {
+          "validated": { "type": "boolean", "const": false },
+          "reason": { "type": "string", "const": "NO_PLAYER_VALIDATION_REQUIRED" }
+        }
+      },
+      "Voucher": {
+        "type": "object",
+        "title": "Voucher",
+        "description": "A delivered voucher code. Treat codes as bearer secrets: anyone holding one can redeem it.",
+        "required": ["code"],
+        "properties": {
+          "code": { "type": "string", "description": "The code the buyer redeems.", "examples": ["XXXX-XXXX-XXXX-XXXX"] },
+          "serial_number": { "type": ["string", "null"], "description": "Issuer serial, when the product has one.", "examples": ["SN0000000000"] },
+          "expiry_date": { "type": ["string", "null"], "format": "date-time", "description": "Expiry instant, when the product expires.", "examples": ["2026-12-31T00:00:00Z"] }
+        }
+      },
+      "SubTransaction": {
+        "type": "object",
+        "title": "SubTransaction",
+        "description": "The state of one unit within an order. Units are fulfilled independently, which is how an order ends up `partial`.",
+        "required": ["id", "status", "amount", "created_at"],
+        "properties": {
+          "id": { "type": "integer", "minimum": 1, "description": "The unit's 1-based position within the order (1…n). Not a database id; the same unit keeps the same number on every read.", "examples": [1] },
+          "status": { "type": "string", "enum": ["pending", "completed", "refunded"], "description": "A unit stays `pending` until it is delivered (`completed`) or its charge is returned to your wallet (`refunded`).", "examples": ["completed"] },
+          "player_id": { "type": "string", "examples": ["123456789"] },
+          "player_name": { "type": ["string", "null"], "examples": ["ProGamer99"] },
+          "amount": { "type": "string", "description": "Six-decimal USD string charged for this unit.", "examples": ["0.950000"] },
+          "created_at": { "type": "string", "format": "date-time", "examples": ["2024-06-15T12:00:00Z"] },
+          "completed_at": { "type": ["string", "null"], "format": "date-time", "description": "When the unit settled — delivered or refunded; `null` while it is pending.", "examples": ["2024-06-15T12:00:05Z"] },
+          "retry_count": { "type": "integer", "deprecated": true, "description": "Deprecated: always 0. Kept only so existing integrations keep parsing; it will be removed.", "examples": [0] },
+          "max_retries": { "type": "integer", "deprecated": true, "description": "Deprecated: always 0. Kept only so existing integrations keep parsing; it will be removed.", "examples": [0] },
+          "voucher_codes": { "type": "array", "description": "Codes delivered by this unit, when it delivers codes — each with `code`, `serial_number` and `expiry_date` as text.", "items": { "$ref": "#/components/schemas/Voucher" } }
+        }
+      },
+      "SubTransactionSummary": {
+        "type": "object",
+        "title": "SubTransactionSummary",
+        "description": "Unit counts for the order: `completed + pending + refunded` always equals `total`. Use this rather than counting `sub_transactions` yourself.",
+        "required": ["total", "completed", "pending", "refunded"],
+        "properties": {
+          "total": { "type": "integer", "description": "Units in the order.", "examples": [1] },
+          "completed": { "type": "integer", "description": "Units delivered.", "examples": [1] },
+          "failed": { "type": "integer", "deprecated": true, "description": "Deprecated: always 0 — an undelivered unit counts as `pending` until it is refunded. Kept only so existing integrations keep parsing; it will be removed.", "examples": [0] },
+          "pending": { "type": "integer", "description": "Units not yet delivered or refunded.", "examples": [0] },
+          "processing": { "type": "integer", "deprecated": true, "description": "Deprecated: always 0 — counted in `pending`. Kept only so existing integrations keep parsing; it will be removed.", "examples": [0] },
+          "retrying": { "type": "integer", "deprecated": true, "description": "Deprecated: always 0 — counted in `pending`. Kept only so existing integrations keep parsing; it will be removed.", "examples": [0] },
+          "refunded": { "type": "integer", "description": "Units whose charge was returned to your wallet.", "examples": [0] }
+        }
+      },
+      "Order": {
+        "type": "object",
+        "title": "Order",
+        "description": "An order and its fulfilment state.\n\n`status` is `pending` immediately after creation and settles asynchronously. `completed` means every unit was delivered; `refunded` means no unit was delivered and the charge was returned to your wallet; `partial` means some units were delivered and the rest were refunded — inspect `sub_transactions` to see which. An order stays `pending` until every unit is either delivered or refunded.",
+        "required": ["order_id", "status", "quantity", "charged_amount", "currency", "created_at"],
+        "properties": {
+          "order_id": { "type": "string", "format": "uuid", "description": "The UUID you supplied at creation.", "examples": ["01912345-6789-7abc-8def-0123456789ab"] },
+          "status": {
+            "type": "string",
+            "enum": ["pending", "completed", "refunded", "partial"],
+            "description": "`pending` is not terminal — keep polling. `completed`, `refunded` and `partial` are terminal.",
+            "examples": ["completed"]
+          },
+          "player_id": { "type": "string", "description": "Empty string for products with no player lookup.", "examples": ["123456789"] },
+          "player_name": { "type": ["string", "null"], "examples": ["ProGamer99"] },
+          "subcategory_name": { "type": "string", "examples": ["FF 100 Diamonds"] },
+          "quantity": { "type": "integer", "minimum": 1, "examples": [1] },
+          "charged_amount": { "type": "string", "description": "Total debited from your wallet, as a six-decimal USD string.", "examples": ["0.950000"] },
+          "currency": { "type": "string", "const": "USD" },
+          "created_at": { "type": "string", "format": "date-time", "examples": ["2024-06-15T12:00:00Z"] },
+          "completed_at": { "type": ["string", "null"], "format": "date-time", "description": "When the order settled. `null` while it is pending, and may be `null` for a `partial` or `refunded` order.", "examples": ["2024-06-15T12:00:05Z"] },
+          "vouchers": { "type": "array", "description": "Delivered codes. Present only for voucher products, once fulfilled, and never in the list view.", "items": { "$ref": "#/components/schemas/Voucher" } },
+          "sub_transactions": { "type": "array", "description": "Per-unit breakdown for direct top-up orders, in unit order (`id` 1…n).", "items": { "$ref": "#/components/schemas/SubTransaction" } },
+          "sub_transaction_summary": { "$ref": "#/components/schemas/SubTransactionSummary" }
+        }
+      },
+      "Pagination": {
+        "type": "object",
+        "title": "Pagination",
+        "description": "Page metadata. Note the camelCase `totalPages`.",
+        "required": ["page", "limit", "total", "totalPages"],
+        "properties": {
+          "page": { "type": "integer", "examples": [1] },
+          "limit": { "type": "integer", "examples": [50] },
+          "total": { "type": "integer", "description": "Total matching orders across all pages.", "examples": [1] },
+          "totalPages": { "type": "integer", "examples": [1] }
+        }
+      },
+      "Account": {
+        "type": "object",
+        "title": "Account",
+        "description": "The authenticated reseller account.",
+        "required": ["email", "wallet"],
+        "properties": {
+          "email": { "type": "string", "format": "email", "examples": ["partner@example.com"] },
+          "wallet": { "type": "string", "description": "Current balance as a six-decimal USD string. Parse with a decimal type.", "examples": ["1250.500000"] }
+        }
+      },
+      "ValidatePlayerRequest": {
+        "type": "object",
+        "title": "ValidatePlayerRequest",
+        "description": "Send `sub_category_id` and `player_id`, plus any additional field names that `GET /catalog/category/{categoryId}/requirements` lists for the game — as top-level keys, not nested.",
+        "required": ["sub_category_id", "player_id"],
+        "properties": {
+          "sub_category_id": { "type": "integer", "format": "int64", "description": "The `item_id` of the product. Determines which game's validation is used.", "examples": [999] },
+          "player_id": { "type": "string", "description": "The in-game player identifier supplied by your customer.", "examples": ["123456789"] },
+          "zone_id": { "type": "string", "description": "Zone or server, for games that use them.", "examples": ["os_asia"] }
+        },
+        "additionalProperties": true
+      },
+      "CreateOrderRequest": {
+        "type": "object",
+        "title": "CreateOrderRequest",
+        "required": ["order_id", "sub_category_id", "quantity", "requirements"],
+        "properties": {
+          "order_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "A UUID you generate. This is the idempotency key — generate it once before the first attempt and reuse the identical value for every retry so a network failure cannot double-charge you. Any UUID version is accepted.",
+            "examples": ["01912345-6789-7abc-8def-0123456789ab"]
+          },
+          "sub_category_id": { "type": "integer", "format": "int64", "description": "The product's `item_id` from `GET /catalog/subcategories`.", "examples": [999] },
+          "quantity": { "type": "integer", "minimum": 1, "description": "Number of units. Each unit is fulfilled independently.", "examples": [1] },
+          "requirements": {
+            "type": "object",
+            "description": "Delivery details keyed by the `field_name` values from `GET /catalog/category/{categoryId}/requirements`. All values are strings.",
+            "additionalProperties": { "type": "string" },
+            "examples": [{ "player_id": "123456789", "server": "Asia" }]
+          },
+          "expected_unit_price": {
+            "type": "string",
+            "description": "Optional price ceiling, as a six-decimal USD string taken from `GET /catalog/subcategory/{itemId}/price`. If the live unit price exceeds it the order is rejected with `PRICE_INCREASED` rather than overcharging you. Strongly recommended.",
+            "examples": ["0.950000"]
+          }
+        }
+      },
+      "BatchOrdersRequest": {
+        "type": "object",
+        "title": "BatchOrdersRequest",
+        "required": ["order_ids"],
+        "properties": {
+          "order_ids": {
+            "type": "array",
+            "description": "Order UUIDs to look up. At least 1, at most 50.",
+            "items": { "type": "string", "format": "uuid" },
+            "minItems": 1,
+            "maxItems": 50,
+            "examples": [["01912345-6789-7abc-8def-0123456789ab", "01912345-6789-7abc-8def-0123456789ac"]]
+          }
+        }
+      },
+      "BigCategoryListResponse": {
+        "type": "object",
+        "title": "BigCategoryListResponse",
+        "required": ["success", "data"],
+        "properties": {
+          "success": { "type": "boolean", "const": true },
+          "data": { "type": "array", "items": { "$ref": "#/components/schemas/BigCategory" } }
+        }
+      },
+      "CategoryListResponse": {
+        "type": "object",
+        "title": "CategoryListResponse",
+        "required": ["success", "data"],
+        "properties": {
+          "success": { "type": "boolean", "const": true },
+          "data": { "type": "array", "items": { "$ref": "#/components/schemas/Category" } }
+        }
+      },
+      "SubcategoryListResponse": {
+        "type": "object",
+        "title": "SubcategoryListResponse",
+        "required": ["success", "data"],
+        "properties": {
+          "success": { "type": "boolean", "const": true },
+          "data": { "type": "array", "items": { "$ref": "#/components/schemas/Subcategory" } }
+        }
+      },
+      "SubcategoryPriceResponse": {
+        "type": "object",
+        "title": "SubcategoryPriceResponse",
+        "required": ["success", "data"],
+        "properties": {
+          "success": { "type": "boolean", "const": true },
+          "data": { "$ref": "#/components/schemas/SubcategoryPrice" }
+        }
+      },
+      "RequirementListResponse": {
+        "type": "object",
+        "title": "RequirementListResponse",
+        "required": ["success", "data"],
+        "properties": {
+          "success": { "type": "boolean", "const": true },
+          "data": { "type": "array", "items": { "$ref": "#/components/schemas/RequirementField" } }
+        }
+      },
+      "ValidatePlayerResponse": {
+        "type": "object",
+        "title": "ValidatePlayerResponse",
+        "required": ["success", "data"],
+        "properties": {
+          "success": { "type": "boolean", "const": true },
+          "data": {
+            "description": "Either the validated player, or a marker that this product needs no player lookup.",
+            "oneOf": [
+              { "$ref": "#/components/schemas/Player" },
+              { "$ref": "#/components/schemas/PlayerValidationSkipped" }
+            ]
+          }
+        }
+      },
+      "CreateOrderResponse": {
+        "type": "object",
+        "title": "CreateOrderResponse",
+        "description": "Note the doubled envelope: the order is at `data.data`, not `data`. This mirrors the live API exactly.",
+        "required": ["success", "data"],
+        "properties": {
+          "success": { "type": "boolean", "const": true },
+          "data": {
+            "type": "object",
+            "required": ["success", "data"],
+            "properties": {
+              "success": { "type": "boolean", "const": true },
+              "data": { "$ref": "#/components/schemas/Order" }
+            }
+          }
+        }
+      },
+      "OrderResponse": {
+        "type": "object",
+        "title": "OrderResponse",
+        "required": ["success", "data"],
+        "properties": {
+          "success": { "type": "boolean", "const": true },
+          "data": { "$ref": "#/components/schemas/Order" }
+        }
+      },
+      "BatchOrdersResponse": {
+        "type": "object",
+        "title": "BatchOrdersResponse",
+        "required": ["success", "data"],
+        "properties": {
+          "success": { "type": "boolean", "const": true },
+          "data": {
+            "type": "object",
+            "required": ["orders", "not_found"],
+            "properties": {
+              "orders": { "type": "array", "items": { "$ref": "#/components/schemas/Order" } },
+              "not_found": {
+                "type": "array",
+                "description": "IDs that matched no order on your account. Not an error.",
+                "items": { "type": "string" }
+              }
+            }
+          }
+        }
+      },
+      "OrderListResponse": {
+        "type": "object",
+        "title": "OrderListResponse",
+        "required": ["success", "data"],
+        "properties": {
+          "success": { "type": "boolean", "const": true },
+          "data": {
+            "type": "object",
+            "required": ["orders", "pagination"],
+            "properties": {
+              "orders": { "type": "array", "items": { "$ref": "#/components/schemas/Order" } },
+              "pagination": { "$ref": "#/components/schemas/Pagination" }
+            }
+          }
+        }
+      },
+      "AccountResponse": {
+        "type": "object",
+        "title": "AccountResponse",
+        "description": "Note that the payload is under `account`, not the usual `data`.",
+        "required": ["success", "account"],
+        "properties": {
+          "success": { "type": "boolean", "const": true },
+          "account": { "$ref": "#/components/schemas/Account" }
+        }
+      }
+    },
+    "responses": {
+      "BadRequest": {
+        "description": "The request was rejected. See `error.code`; `error.action` is `FIX_INPUT`.",
+        "headers": { "X-RateLimit-Limit": { "$ref": "#/components/headers/XRateLimitLimit" }, "X-RateLimit-Remaining": { "$ref": "#/components/headers/XRateLimitRemaining" }, "X-RateLimit-Reset": { "$ref": "#/components/headers/XRateLimitReset" } },
+        "content": {
+          "application/json": {
+            "schema": { "$ref": "#/components/schemas/Error" },
+            "examples": {
+              "missingField": {
+                "summary": "MISSING_REQUIRED_FIELD",
+                "value": { "success": false, "error": { "code": "MISSING_REQUIRED_FIELD", "message": "Required field is missing", "action": "FIX_INPUT", "retryable": false, "retry_after": null, "details": { "field": "order_id" } } }
+              }
+            }
+          }
+        }
+      },
+      "Unauthorized": {
+        "description": "The API key is missing or invalid. The body also repeats `code`, `action`, `retryable` and `retry_after`, with a `msg` sentence, at its top level for older clients — read the `error` object.",
+        "content": {
+          "application/json": {
+            "schema": { "$ref": "#/components/schemas/Error" },
+            "examples": {
+              "missingKey": {
+                "summary": "MISSING_API_KEY",
+                "value": { "success": false, "error": { "code": "MISSING_API_KEY", "message": "Missing Authorization header", "action": "FIX_INPUT", "retryable": false, "retry_after": null } }
+              },
+              "invalidKey": {
+                "summary": "INVALID_API_KEY",
+                "value": { "success": false, "error": { "code": "INVALID_API_KEY", "message": "Invalid API key", "action": "FIX_INPUT", "retryable": false, "retry_after": null } }
+              }
+            }
+          }
+        }
+      },
+      "Forbidden": {
+        "description": "The key is valid but the account or source IP is not permitted. The body also repeats `code`, `action`, `retryable` and `retry_after`, with a `msg` sentence, at its top level for older clients — read the `error` object.",
+        "content": {
+          "application/json": {
+            "schema": { "$ref": "#/components/schemas/Error" },
+            "examples": {
+              "frozen": {
+                "summary": "ACCOUNT_FROZEN",
+                "value": { "success": false, "error": { "code": "ACCOUNT_FROZEN", "message": "Account is frozen", "action": "CONTACT_SUPPORT", "retryable": false, "retry_after": null } }
+              },
+              "ipNotAllowed": {
+                "summary": "IP_NOT_ALLOWED",
+                "value": { "success": false, "error": { "code": "IP_NOT_ALLOWED", "message": "IP address not in allowlist", "action": "FIX_INPUT", "retryable": false, "retry_after": null } }
+              }
+            }
+          }
+        }
+      },
+      "NotFound": {
+        "description": "The requested resource does not exist. See `error.code`.",
+        "headers": { "X-RateLimit-Limit": { "$ref": "#/components/headers/XRateLimitLimit" }, "X-RateLimit-Remaining": { "$ref": "#/components/headers/XRateLimitRemaining" }, "X-RateLimit-Reset": { "$ref": "#/components/headers/XRateLimitReset" } },
+        "content": {
+          "application/json": {
+            "schema": { "$ref": "#/components/schemas/Error" },
+            "examples": {
+              "itemNotFound": {
+                "summary": "ITEM_NOT_FOUND",
+                "value": { "success": false, "error": { "code": "ITEM_NOT_FOUND", "message": "Item not found", "action": "FIX_INPUT", "retryable": false, "retry_after": null } }
+              }
+            }
+          }
+        }
+      },
+      "Conflict": {
+        "description": "The request conflicts with the current state: the order already exists (`DUPLICATE_ORDER`, action `CHECK_ORDER`), the product cannot be sold right now (`PRODUCT_UNAVAILABLE`, action `RETRY_LATER`), or its price is being refreshed (`PRICING_UPDATING`, action `RETRY_SOON`, with a `Retry-After` header).",
+        "headers": {
+          "Retry-After": { "$ref": "#/components/headers/RetryAfter" },
+          "X-RateLimit-Limit": { "$ref": "#/components/headers/XRateLimitLimit" },
+          "X-RateLimit-Remaining": { "$ref": "#/components/headers/XRateLimitRemaining" },
+          "X-RateLimit-Reset": { "$ref": "#/components/headers/XRateLimitReset" }
+        },
+        "content": {
+          "application/json": {
+            "schema": { "$ref": "#/components/schemas/Error" },
+            "examples": {
+              "duplicate": {
+                "summary": "DUPLICATE_ORDER",
+                "value": { "success": false, "error": { "code": "DUPLICATE_ORDER", "message": "Order with this order_id already exists", "action": "CHECK_ORDER", "retryable": false, "retry_after": null } }
+              },
+              "productUnavailable": {
+                "summary": "PRODUCT_UNAVAILABLE",
+                "value": { "success": false, "error": { "code": "PRODUCT_UNAVAILABLE", "message": "This product is temporarily unavailable. Please try again later.", "action": "RETRY_LATER", "retryable": true, "retry_after": null } }
+              },
+              "pricingUpdating": {
+                "summary": "PRICING_UPDATING",
+                "value": { "success": false, "error": { "code": "PRICING_UPDATING", "message": "Product pricing is being updated, please retry shortly", "action": "RETRY_SOON", "retryable": true, "retry_after": 30 } }
+              }
+            }
+          }
+        }
+      },
+      "ProductUnavailable": {
+        "description": "The product exists but cannot be sold right now (`PRODUCT_UNAVAILABLE`, action `RETRY_LATER`). Try again later, or choose a different product.",
+        "headers": { "X-RateLimit-Limit": { "$ref": "#/components/headers/XRateLimitLimit" }, "X-RateLimit-Remaining": { "$ref": "#/components/headers/XRateLimitRemaining" }, "X-RateLimit-Reset": { "$ref": "#/components/headers/XRateLimitReset" } },
+        "content": {
+          "application/json": {
+            "schema": { "$ref": "#/components/schemas/Error" },
+            "examples": {
+              "productUnavailable": {
+                "summary": "PRODUCT_UNAVAILABLE",
+                "value": { "success": false, "error": { "code": "PRODUCT_UNAVAILABLE", "message": "This product is temporarily unavailable. Please try again later.", "action": "RETRY_LATER", "retryable": true, "retry_after": null } }
+              }
+            }
+          }
+        }
+      },
+      "TooManyRequests": {
+        "description": "The rate limit for this endpoint was exceeded. `error.retry_after` and the `Retry-After` header carry the seconds until the window resets.",
+        "headers": {
+          "Retry-After": { "$ref": "#/components/headers/RetryAfter" },
+          "X-RateLimit-Limit": { "$ref": "#/components/headers/XRateLimitLimit" }, "X-RateLimit-Remaining": { "$ref": "#/components/headers/XRateLimitRemaining" }, "X-RateLimit-Reset": { "$ref": "#/components/headers/XRateLimitReset" }
+        },
+        "content": {
+          "application/json": {
+            "schema": { "$ref": "#/components/schemas/RateLimitError" },
+            "examples": {
+              "rateLimited": {
+                "summary": "RATE_LIMIT_EXCEEDED",
+                "value": {
+                  "success": false,
+                  "error": {
+                    "code": "RATE_LIMIT_EXCEEDED",
+                    "message": "Rate limit exceeded. Try again after retry_after seconds.",
+                    "action": "RETRY_LATER",
+                    "retryable": true,
+                    "retry_after": 45,
+                    "details": {
+                      "limit": 80,
+                      "remaining": 0,
+                      "retry_after": 45,
+                      "window_seconds": 60
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "InternalError": {
+        "description": "An unexpected server-side error. Send the same request again after `retry_after` seconds.",
+        "headers": {
+          "Retry-After": { "$ref": "#/components/headers/RetryAfter" }
+        },
+        "content": {
+          "application/json": {
+            "schema": { "$ref": "#/components/schemas/Error" },
+            "examples": {
+              "internal": {
+                "summary": "INTERNAL_ERROR",
+                "value": { "success": false, "error": { "code": "INTERNAL_ERROR", "message": "Internal server error", "action": "RETRY_LATER", "retryable": true, "retry_after": 30 } }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "x-error-catalog": [
+    { "code": "MISSING_API_KEY", "httpStatus": 401, "category": "auth", "message": "API key is required", "description": "No Authorization header was provided, or the header format is incorrect.", "solution": "Include the header: Authorization: Bearer <keyId>.<secret>", "action": "FIX_INPUT", "retryable": false },
+    { "code": "INVALID_API_KEY", "httpStatus": 401, "category": "auth", "message": "Invalid API key", "description": "The provided API key does not match any active key in the system.", "solution": "Verify your key ID and secret are correct. Regenerate the key from the API Access panel if needed.", "action": "FIX_INPUT", "retryable": false },
+    { "code": "ACCOUNT_DISABLED", "httpStatus": 403, "category": "authz", "message": "Account is disabled", "description": "No longer returned. An account that cannot place orders answers ACCOUNT_FROZEN (HTTP 403).", "solution": "Handle ACCOUNT_FROZEN instead.", "retryable": false, "retired": true, "replacedBy": "ACCOUNT_FROZEN" },
+    { "code": "ACCOUNT_FROZEN", "httpStatus": 403, "category": "authz", "message": "Account is frozen", "description": "Your account has been temporarily frozen, usually due to suspicious activity.", "solution": "Contact support to unfreeze your account.", "action": "CONTACT_SUPPORT", "retryable": false },
+    { "code": "IP_NOT_ALLOWED", "httpStatus": 403, "category": "authz", "message": "IP address not in allowlist", "description": "The request originated from an IP address not in your API key allowlist.", "solution": "Add your server IP to the allowlist in the API Access panel, or remove IP restrictions.", "action": "FIX_INPUT", "retryable": false },
+    { "code": "RELOAD_REQUIRED", "httpStatus": 403, "category": "authz", "message": "Reload your account to see prices.", "description": "This account has never been reloaded and its first 7 days are over, so prices are hidden. GET /catalog/subcategories still lists the products, without prices and with prices_locked: true; GET /catalog/subcategory/:itemId/price answers this code.", "solution": "Reload your account from the Reload page of your panel, then send the request again.", "action": "TOP_UP", "retryable": false },
+    { "code": "MISSING_REQUIRED_FIELD", "httpStatus": 400, "category": "validation", "message": "Missing required field", "description": "A required field is missing from the request body. For player requirements, details.field names the missing field.", "solution": "Check the endpoint documentation — and GET /catalog/category/:categoryId/requirements for player fields — then send every required field.", "action": "FIX_INPUT", "retryable": false },
+    { "code": "INVALID_PARAMETER_FORMAT", "httpStatus": 400, "category": "validation", "message": "A parameter has an invalid format", "description": "A requirement field has the wrong format (for example text in a numeric field). details.field names the field.", "solution": "Re-read the category requirements and send the field in the format its data_type and validation rules expect.", "action": "FIX_INPUT", "retryable": false },
+    { "code": "INVALID_PARAMETER_VALUE", "httpStatus": 400, "category": "validation", "message": "A parameter has an invalid value", "description": "A requirement field is outside its allowed values (below the minimum, above the maximum, or not one of its select_options). details.field names the field.", "solution": "Send a value the category requirements allow for that field.", "action": "FIX_INPUT", "retryable": false },
+    { "code": "INVALID_PARAMETER_LENGTH", "httpStatus": 400, "category": "validation", "message": "A parameter has an invalid length", "description": "A requirement field is shorter or longer than allowed. details.field names the field.", "solution": "Check min_length / max_length in the category requirements.", "action": "FIX_INPUT", "retryable": false },
+    { "code": "INVALID_UUID_FORMAT", "httpStatus": 400, "category": "validation", "message": "Invalid UUID format", "description": "The order_id is not a valid UUID format.", "solution": "Use any valid UUID format (v1, v4, v7, etc). Format: xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx.", "action": "FIX_INPUT", "retryable": false },
+    { "code": "INVALID_QUANTITY", "httpStatus": 400, "category": "validation", "message": "Invalid quantity", "description": "Quantity must be a positive integer.", "solution": "Provide a quantity >= 1 as an integer.", "action": "FIX_INPUT", "retryable": false },
+    { "code": "INVALID_CATEGORY_ID", "httpStatus": 400, "category": "validation", "message": "Invalid category ID", "description": "The provided categoryId is not a valid number.", "solution": "Use the Catalog Explorer or GET /catalog/categories to find valid category IDs.", "action": "FIX_INPUT", "retryable": false },
+    { "code": "INVALID_BIG_CATEGORY_ID", "httpStatus": 400, "category": "validation", "message": "Invalid big category ID", "description": "The provided bigCategoryId is not a valid number.", "solution": "Use the Catalog Explorer or GET /catalog/big-categories to find valid big category IDs.", "action": "FIX_INPUT", "retryable": false },
+    { "code": "INVALID_ITEM_ID", "httpStatus": 400, "category": "validation", "message": "Invalid item ID", "description": "The provided item ID is not valid.", "solution": "Use the Catalog Explorer or GET /catalog/subcategories to find valid item IDs.", "action": "FIX_INPUT", "retryable": false },
+    { "code": "INVALID_SUBCATEGORY", "httpStatus": 400, "category": "validation", "message": "Invalid subcategory", "description": "The subcategory ID does not exist.", "solution": "Verify the sub_category_id using the catalog endpoints.", "action": "FIX_INPUT", "retryable": false },
+    { "code": "INVALID_PRODUCT_CONFIG", "httpStatus": 400, "category": "validation", "message": "Invalid product configuration", "description": "No longer returned. A missing requirement field now answers MISSING_REQUIRED_FIELD; a product that cannot be sold right now answers PRODUCT_UNAVAILABLE.", "solution": "Handle MISSING_REQUIRED_FIELD and PRODUCT_UNAVAILABLE instead.", "retryable": false, "retired": true, "replacedBy": "MISSING_REQUIRED_FIELD" },
+    { "code": "INVALID_PAGINATION", "httpStatus": 400, "category": "validation", "message": "Invalid pagination parameters", "description": "Page or limit values are out of range.", "solution": "Use page >= 1 and limit between 1 and 100.", "action": "FIX_INPUT", "retryable": false },
+    { "code": "INVALID_DATE_FORMAT", "httpStatus": 400, "category": "validation", "message": "Invalid date format", "description": "The created_after or created_before parameter is not a valid ISO 8601 date.", "solution": "Use ISO 8601 format: 2024-01-01T00:00:00Z.", "action": "FIX_INPUT", "retryable": false },
+    { "code": "PLAYER_NOT_FOUND", "httpStatus": 400, "category": "player", "message": "Player not found", "description": "The game confirmed that this player ID does not exist. Only a confirmed answer returns this code — when the ID cannot be checked you get PLAYER_CHECK_UNAVAILABLE instead.", "solution": "Verify the player ID is correct. Check if a zone_id is required for the game.", "action": "FIX_INPUT", "retryable": false },
+    { "code": "PLAYER_CHECK_UNAVAILABLE", "httpStatus": 503, "category": "player", "message": "Player IDs for this game can't be verified right now", "description": "Player IDs for this game cannot be checked at the moment. The player ID was NOT rejected.", "solution": "Try the same request again after retry_after seconds. Do not tell your customer the ID is wrong.", "action": "RETRY_LATER", "retryable": true, "retryAfter": 60 },
+    { "code": "PLAYER_BUSY", "httpStatus": 429, "category": "player", "message": "This player ID is already being checked", "description": "Another request for the same player ID is still being checked.", "solution": "Send the request again after retry_after seconds.", "action": "RETRY_SOON", "retryable": true, "retryAfter": 5 },
+    { "code": "PLAYER_VALIDATION_FAILED", "httpStatus": 400, "category": "player", "message": "Player validation failed", "description": "No longer returned. A player ID that cannot be checked right now answers PLAYER_CHECK_UNAVAILABLE (HTTP 503).", "solution": "Handle PLAYER_CHECK_UNAVAILABLE instead.", "retryable": false, "retired": true, "replacedBy": "PLAYER_CHECK_UNAVAILABLE" },
+    { "code": "REGION_MISMATCH", "httpStatus": 400, "category": "player", "message": "This player's region can't receive this product", "description": "The player belongs to a region this product cannot be delivered to. The error carries player_region and player_name.", "solution": "Choose the product for the player's region.", "action": "CHOOSE_OTHER", "retryable": false },
+    { "code": "INSUFFICIENT_BALANCE", "httpStatus": 400, "category": "business", "message": "Insufficient wallet balance", "description": "Your wallet does not have enough funds to complete this order.", "solution": "Top up your wallet from the Reload page before placing the order.", "action": "TOP_UP", "retryable": false },
+    { "code": "OUT_OF_STOCK", "httpStatus": 400, "category": "business", "message": "Product is out of stock", "description": "The requested product is out of stock right now.", "solution": "Try again later or choose a different product.", "action": "RETRY_LATER", "retryable": true },
+    { "code": "INSUFFICIENT_STOCK", "httpStatus": 400, "category": "business", "message": "Fewer units are available than requested", "description": "Fewer units are available than your order asked for. Unlike OUT_OF_STOCK this one you can act on: error.max_quantity is how many units can be ordered right now. Nothing was charged.", "solution": "Send the order again with a quantity of error.max_quantity or less.", "action": "FIX_INPUT", "retryable": false },
+    { "code": "PRODUCT_UNAVAILABLE", "httpStatus": 409, "category": "business", "message": "This product is temporarily unavailable", "description": "The product exists but cannot be sold right now.", "solution": "Try again later, or choose a different product.", "action": "RETRY_LATER", "retryable": true },
+    { "code": "PRICING_UPDATING", "httpStatus": 409, "category": "business", "message": "Product pricing is being updated", "description": "This product's price is being refreshed.", "solution": "Send the same request again after retry_after seconds, then re-check the price.", "action": "RETRY_SOON", "retryable": true, "retryAfter": 30 },
+    { "code": "OFFER_NOT_FOUND", "httpStatus": 400, "category": "business", "message": "This offer is not available for this player account", "description": "A one-time offer (for example a first-top-up bonus) is not available for this player account — it may already have been used.", "solution": "Choose a different product for this player.", "action": "CHOOSE_OTHER", "retryable": false },
+    { "code": "DUPLICATE_ORDER", "httpStatus": 409, "category": "business", "message": "Duplicate order ID", "description": "An order with this UUID already exists. This is an idempotency protection.", "solution": "Generate a new UUID for a new order. Getting this on a retry means the first attempt went through: read that order with GET /orders/{orderId} instead of creating another.", "action": "CHECK_ORDER", "retryable": false },
+    { "code": "PRICE_INCREASED", "httpStatus": 400, "category": "business", "message": "Price has increased beyond expected", "description": "The current unit price is higher than the expected_unit_price you provided.", "solution": "Fetch the latest price with GET /catalog/subcategory/:id/price and update expected_unit_price.", "action": "FIX_INPUT", "retryable": false },
+    { "code": "SUBCATEGORY_DISABLED", "httpStatus": 400, "category": "business", "message": "Subcategory is disabled", "description": "No longer returned. A product that cannot be sold right now answers PRODUCT_UNAVAILABLE (HTTP 409).", "solution": "Handle PRODUCT_UNAVAILABLE instead.", "retryable": false, "retired": true, "replacedBy": "PRODUCT_UNAVAILABLE" },
+    { "code": "ORDER_NOT_FOUND", "httpStatus": 404, "category": "notfound", "message": "Order not found", "description": "No order exists with the given order ID.", "solution": "Verify the order ID is correct.", "action": "FIX_INPUT", "retryable": false },
+    { "code": "ITEM_NOT_FOUND", "httpStatus": 404, "category": "notfound", "message": "Item not found", "description": "The requested catalog item does not exist.", "solution": "Use the catalog endpoints to find valid item IDs.", "action": "FIX_INPUT", "retryable": false },
+    { "code": "NO_REQUIREMENTS_FOUND", "httpStatus": 404, "category": "notfound", "message": "This category has no player requirements.", "description": "The category needs no player input (gift cards). catalog.fields() turns it into an empty list.", "solution": "Nothing to do: send no fields.", "action": "NONE", "retryable": false },
+    { "code": "ITEM_NOT_AVAILABLE", "httpStatus": 404, "category": "notfound", "message": "Item not available", "description": "No longer returned. An item that exists but cannot be sold right now answers PRODUCT_UNAVAILABLE (HTTP 409).", "solution": "Handle PRODUCT_UNAVAILABLE instead.", "retryable": false, "retired": true, "replacedBy": "PRODUCT_UNAVAILABLE" },
+    { "code": "RATE_LIMIT_EXCEEDED", "httpStatus": 429, "category": "ratelimit", "message": "Rate limit exceeded", "description": "You have exceeded the limit for this endpoint. The per-minute buckets (catalog, orders, account) send X-RateLimit-Limit, X-RateLimit-Remaining and X-RateLimit-Reset on every response, and details repeats limit, remaining (0), retry_after and window_seconds. POST /player/validate is metered by your daily player-check quota instead: it sends no X-RateLimit headers, and its 429 carries limit, current, remaining, reset_at and reset_in_seconds inside error. Either way error.retry_after and the Retry-After header carry the seconds to wait.", "solution": "Wait for the number of seconds in retry_after or the Retry-After header before retrying. On the per-minute endpoints, watch X-RateLimit-Remaining to avoid hitting the limit at all.", "action": "RETRY_LATER", "retryable": true },
+    { "code": "INTERNAL_ERROR", "httpStatus": 500, "category": "server", "message": "Internal server error", "description": "An unexpected error occurred on the server.", "solution": "Send the request again after retry_after seconds. For POST /orders/create reuse the same order_id, so the order can never be created twice. If it persists, contact support.", "action": "RETRY_LATER", "retryable": true, "retryAfter": 30 },
+    { "code": "SERVICE_UNAVAILABLE", "httpStatus": 503, "category": "server", "message": "Service temporarily unavailable", "description": "No longer returned. A server-side fault answers INTERNAL_ERROR (HTTP 500); the only 503 is PLAYER_CHECK_UNAVAILABLE, when a player ID cannot be checked right now.", "solution": "Handle INTERNAL_ERROR and PLAYER_CHECK_UNAVAILABLE instead.", "retryable": false, "retired": true, "replacedBy": "INTERNAL_ERROR" },
+    { "code": "INVALID_ORDER_IDS_FORMAT", "httpStatus": 400, "category": "batch", "message": "Invalid order_ids format", "description": "The order_ids field must be an array of strings.", "solution": "Provide order_ids as: { \"order_ids\": [\"uuid1\", \"uuid2\"] }.", "action": "FIX_INPUT", "retryable": false },
+    { "code": "EMPTY_ORDER_IDS", "httpStatus": 400, "category": "batch", "message": "Empty order_ids array", "description": "The order_ids array cannot be empty.", "solution": "Provide at least one order ID in the array.", "action": "FIX_INPUT", "retryable": false },
+    { "code": "TOO_MANY_ORDER_IDS", "httpStatus": 400, "category": "batch", "message": "Too many order IDs", "description": "Maximum 50 order IDs can be queried at once.", "solution": "Split your request into batches of 50 or fewer.", "action": "FIX_INPUT", "retryable": false }
+  ]
+}

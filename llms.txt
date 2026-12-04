@@ -1,0 +1,27 @@
+# shop2topup (Python SDK)
+
+> Official Python SDK for the Shop2Topup Reseller API: buy game top-ups and gift cards from your server, paid from your Shop2Topup wallet. `pip install shop2topup` (Python 3.9+, no dependencies; `shop2topup[async]` adds httpx for AsyncShop2Topup).
+
+Key facts:
+- Client: `Shop2Topup(api_key=None)` reads `SHOP2TOPUP_API_KEY` (and `SHOP2TOPUP_BASE_URL`; without it, production: real money); server-side only.
+- Money is `decimal.Decimal`, never float. Times are aware UTC datetimes.
+- `catalog.fields(category_id)` builds the form; `[]` for gift cards. Gift cards skip `players.check` and send `fields={}`.
+- `orders.buy(order_id=..., pack_id=..., expected_price=..., fields=...)`: `expected_price` is required = the exact `catalog.price(pack_id).price` shown to the buyer; save `order_id` (UUID, `new_order_id()`) before calling; calling again with the same id never charges twice (`order.already_existed`). A new `order_id` only when `err.order_may_exist` is False. `order_may_exist` speaks only for the call that raised it: after a crash or a restart, read the saved id first (`orders.get(saved_id)`); found = your order, `ORDER_NOT_FOUND` = call `buy` again with the same id. Never a new id for that purchase because a resumed call was refused.
+- Waiting: `orders.wait(order_id, timeout=120)` (first check after 2 s, then every 20 s) until `completed` / `refunded` / `partial`; on `WAIT_TIMEOUT` (`err.order`) keep the order pending and let the webhook and a scheduled `orders.get_many` finish it. On `partial`, collect codes from `order.codes` and every unit's `codes`.
+- One exception `Shop2TopupError`; branch on `err.action` (`NONE` = nothing to do; `SIGN_IN` is not sent by the API today, a bad key is `INVALID_API_KEY` with `FIX_INPUT`).
+- Webhooks: answer the unsigned setup check (header `X-Shop2Topup-Event: webhook.test`, no `X-Shop2Topup-Signature`) with 2xx and nothing else; verify every other message with `verify_webhook(raw_body_bytes, header, secret=...)` on the raw bytes. Top-ups send one message per unit, gift cards one when the order settles; update idempotently from `event.order.status`, forward only. A delivery without a 2xx in 10 s is tried 3 times in all (30 s, then 1 min) and dropped after 1 h, so a message can repeat: save first, then answer 2xx. `tolerance=0` / `now=` only to replay recorded messages in tests.
+
+## Docs
+- [GUIDE.md](GUIDE.md): integration guide (flow, money, orders, waiting, errors, limits, webhook body and headers), shipped in the sdist
+- [FAQ.md](FAQ.md): short answers, shipped in the sdist
+- [AGENTS.md](AGENTS.md): rules for AI tools, every method signature, recipes (FastAPI, Flask, http.server, Django, checkout, scheduled job, status mapping)
+- [README.md](README.md): install, quick start, waiting, errors, webhooks
+- [Python SDK docs](https://shop2topup.com/en/reseller-api/docs/sdk-python) and [Build with AI](https://shop2topup.com/en/reseller-api/docs/build-with-ai) on shop2topup.com
+- [Everything in one file](https://shop2topup.com/llms-full.txt): guide, FAQ and the four SDK readmes
+- [API reference](https://shop2topup.com/en/reseller-api/docs)
+
+## Examples
+- [examples/quickstart.py](examples/quickstart.py)
+- [examples/fastapi_webhook.py](examples/fastapi_webhook.py)
+- [examples/flask_webhook.py](examples/flask_webhook.py)
+- [examples/stdlib_webhook.py](examples/stdlib_webhook.py)
