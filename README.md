@@ -194,7 +194,7 @@ async with AsyncShop2Topup() as s2t:                 # key from SHOP2TOPUP_API_K
 
 ## Options
 
-`Shop2Topup(api_key=None, *, base_url=None, timeout=30, max_retries=2, max_retry_wait=30, webhook_secret=None, user_agent=None, transport=None, clock=None, sleep=None)`.
+`Shop2Topup(api_key=None, *, base_url=None, timeout=30, max_retries=2, max_retry_wait=30, catalog_cache=300, webhook_secret=None, user_agent=None, transport=None, clock=None, sleep=None)`. `catalog_cache`: seconds that `games`, `categories`, `packs` and `find` reuse a loaded list (the API allows 2 calls a minute per list), so make one client and reuse it; 0 asks the API on every call. `catalog.price` is always live.
 `api_key` falls back to `SHOP2TOPUP_API_KEY`, `base_url` to `SHOP2TOPUP_BASE_URL` (default `https://shop2topup.com/api/endpoints/v1`). Every duration is in seconds. `transport`, `clock` (epoch seconds, like `time.time`) and `sleep` are injectable for your own tests (see `shop2topup.transport`). Redirects are never followed.
 
 ## Examples

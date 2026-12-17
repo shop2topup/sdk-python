@@ -9,6 +9,7 @@ loops (3.2) exist in one place for both clients.
 
 from __future__ import annotations
 
+import copy
 import json
 import random
 import sys
@@ -51,6 +52,10 @@ T = TypeVar("T")
 
 DEFAULT_BASE_URL = "https://shop2topup.com/api/endpoints/v1"
 BATCH_SIZE = 50
+
+GAMES_PATH = "/catalog/big-categories"
+CATEGORIES_PATH = "/catalog/categories"
+PACKS_PATH = "/catalog/subcategories"
 
 
 class _Required:
@@ -341,8 +346,9 @@ def call(
     retry_429: bool = True,
     order_id: Optional[str] = None,
     trace: Optional[Trace] = None,
+    once: bool = False,
 ) -> Flow[Tuple[int, Dict[str, Any]]]:
-    """One API call with the retry rules. ``body`` is sent byte-for-byte on every attempt.
+    """One API call with the retry rules (``once``: a single attempt). ``body`` is sent byte-for-byte on every attempt.
 
     ``trace.uncertain`` is set once any attempt had an uncertain outcome (contract 10.17).
     """
@@ -365,7 +371,7 @@ def call(
             err.order_id = order_id
         if trace is not None and _uncertain(err):
             trace.uncertain = True
-        wait = retry_wait(cfg, err, attempt + 1, retry_429) if attempt < cfg.max_retries else None
+        wait = retry_wait(cfg, err, attempt + 1, retry_429) if attempt < cfg.max_retries and not once else None
         if wait is None:
             raise err
         attempt += 1
@@ -410,6 +416,41 @@ def _order(value: Any) -> Order:
 def account_get(cfg: Config) -> Flow[Account]:
     status, body = yield from call(cfg, "GET", "/account")
     return _shape(cfg, status, body, lambda: Account.from_api(_need_dict(body.get("account"))))
+
+
+def catalog_whole(cfg: Config, path: str, locale: Optional[str], once: bool) -> Flow[Tuple[List[Dict[str, Any]], bool]]:
+    """One whole list for the kept copy (contract 10.21): ``(rows, prices_locked)``."""
+    query = {"locale": locale, "for_ui": None if path == PACKS_PATH else True}
+    status, body = yield from call(cfg, "GET", path, query, once=once)
+    rows = _shape(cfg, status, body, lambda: [_need_dict(r) for r in _need_list(_data(body))])
+    return rows, body.get("prices_locked") is True
+
+
+def games_from(rows: Sequence[Dict[str, Any]], with_images: bool) -> List[Game]:
+    out = [Game.from_api(r) for r in copy.deepcopy(list(rows))]
+    if not with_images:
+        for g in out:
+            g.image_url = None
+    return out
+
+
+def categories_from(rows: Sequence[Dict[str, Any]], game_id: Any, with_images: bool) -> List[Category]:
+    wanted = [r for r in rows if game_id is None or int_id(r.get("big_category_id")) == game_id]
+    out = [Category.from_api(r) for r in copy.deepcopy(wanted)]
+    if not with_images:
+        for c in out:
+            c.image_url = None
+    return out
+
+
+def packs_from(rows: Sequence[Dict[str, Any]], locked: bool, category_id: Any) -> List[Pack]:
+    wanted = [r for r in rows if category_id is None or int_id(r.get("category_id")) == category_id]
+    return [Pack.from_api(r, prices_locked=locked or r.get("prices_locked") is True) for r in copy.deepcopy(wanted)]
+
+
+def can_filter(value: Any) -> bool:
+    """An id the server refuses is sent to it, so its error stays the same."""
+    return value is None or (isinstance(value, int) and not isinstance(value, bool) and 0 < value <= 999_999_999)
 
 
 def catalog_games(cfg: Config, locale: Optional[str], with_images: bool) -> Flow[List[Game]]:
@@ -460,10 +501,30 @@ def catalog_fields(cfg: Config, category_id: Any) -> Flow[List[Field]]:
 
 def catalog_find(cfg: Config, text: str, type_: Optional[str]) -> Flow[List[Pack]]:
     """Packs whose own name, category name or game name contains ``text`` (case- and accent-insensitive)."""
-    needle = fold(text).strip()
     games = yield from catalog_games(cfg, None, False)
     categories = yield from catalog_categories(cfg, None, None, False)
     packs = yield from catalog_packs(cfg, None, None, False)
+    return find_packs(games, categories, packs, text, type_)
+
+
+def find_in(games: Any, categories: Any, packs: Any, text: str, type_: Optional[str]) -> List[Pack]:
+    """``find_packs`` on the kept lists. Only the packs found are copied."""
+    found = find_packs(
+        [Game.from_api(r) for r in games.rows],
+        [Category.from_api(r) for r in categories.rows],
+        [Pack.from_api(r, prices_locked=packs.locked or r.get("prices_locked") is True) for r in packs.rows],
+        text,
+        type_,
+    )
+    for p in found:
+        p.raw = copy.deepcopy(p.raw)
+    return found
+
+
+def find_packs(
+    games: Sequence[Game], categories: Sequence[Category], packs: Sequence[Pack], text: str, type_: Optional[str]
+) -> List[Pack]:
+    needle = fold(text).strip()
     game_names = {g.id: fold(g.name) for g in games}
     cat_names: Dict[Any, str] = {}
     cat_games: Dict[Any, str] = {}

@@ -34,7 +34,7 @@
   "tags": [
     {
       "name": "catalog",
-      "description": "Browse the product catalog. The hierarchy is **big category** (e.g. Mobile Games) → **category** (a single game or brand) → **subcategory** (a purchasable denomination, identified by `item_id`).\n\nAll five catalog endpoints share one rate-limit bucket of 5000 requests per 60 seconds per account. Catalog data changes slowly — cache it on your side and refresh periodically rather than calling on every page view. Prices, however, are account-specific and should be read fresh from `GET /catalog/subcategory/{itemId}/price` immediately before creating an order."
+      "description": "Browse the product catalog. The hierarchy is **big category** (e.g. Mobile Games) → **category** (a single game or brand) → **subcategory** (a purchasable denomination, identified by `item_id`).\n\nEach of the three lists allows 2 requests per 60 seconds per account; one call without a filter returns the whole list. Item price and category requirements share 600 requests per 60 seconds per account. Catalog data changes slowly — cache it on your side and refresh periodically rather than calling on every page view. Prices, however, are account-specific and should be read fresh from `GET /catalog/subcategory/{itemId}/price` immediately before creating an order."
     },
     {
       "name": "player",
@@ -59,7 +59,7 @@
         "operationId": "listBigCategories",
         "tags": ["catalog"],
         "summary": "List big categories",
-        "description": "Returns every top-level category available to your account — for example Mobile Games, PC Games or Gift Cards.\n\nRate limit: 5000 requests / 60 s per account, shared across all catalog endpoints.",
+        "description": "Returns every top-level category available to your account — for example Mobile Games, PC Games or Gift Cards.\n\nRate limit: 2 requests / 60 s per account.",
         "parameters": [
           { "$ref": "#/components/parameters/ForUi" },
           { "$ref": "#/components/parameters/Locale" }
@@ -112,7 +112,7 @@
         "operationId": "listCategories",
         "tags": ["catalog"],
         "summary": "List categories",
-        "description": "Returns categories, optionally narrowed to one big category. Each category represents a single game or brand.\n\nRate limit: 5000 requests / 60 s per account, shared across all catalog endpoints.",
+        "description": "Returns categories, optionally narrowed to one big category. Each category represents a single game or brand.\n\nRate limit: 2 requests / 60 s per account. One call without a filter returns the whole list: load it once and keep it.",
         "parameters": [
           { "$ref": "#/components/parameters/BigCategoryIdFilter" },
           { "$ref": "#/components/parameters/ForUi" }
@@ -135,7 +135,8 @@
                           "name": "Free Fire",
                           "description": "Garena Free Fire diamonds",
                           "big_category_id": 1,
-                          "big_category_name": "Mobile Games"
+                          "big_category_name": "Mobile Games",
+                          "region_note": "Players from the Middle East and Europe: every pack. Players from CIS countries: only the packs with a bonus."
                         }
                       ]
                     }
@@ -157,7 +158,7 @@
         "operationId": "listSubcategories",
         "tags": ["catalog"],
         "summary": "List subcategories (products)",
-        "description": "Returns the purchasable denominations, optionally narrowed to one category. Each subcategory is one buyable item, identified by `item_id`.\n\n`price` is already personalised to your account. It is a point-in-time value: read `GET /catalog/subcategory/{itemId}/price` immediately before ordering and pass the result as `expected_unit_price`.\n\n`in_stock` tells you whether each product can be ordered right now. It is refreshed about once a minute, so use it to show or hide products in your shop. It is not a reservation: the order itself is checked again when you place it, and answers `OUT_OF_STOCK` if the product sold out in the meantime.\n\nRate limit: 5000 requests / 60 s per account, shared across all catalog endpoints.",
+        "description": "Returns the purchasable denominations, optionally narrowed to one category. Each subcategory is one buyable item, identified by `item_id`.\n\n`price` is already personalised to your account. It is a point-in-time value: read `GET /catalog/subcategory/{itemId}/price` immediately before ordering and pass the result as `expected_unit_price`.\n\n`in_stock` tells you whether each product can be ordered right now. It is refreshed about once a minute, so use it to show or hide products in your shop. It is not a reservation: the order itself is checked again when you place it, and answers `OUT_OF_STOCK` if the product sold out in the meantime.\n\nRate limit: 2 requests / 60 s per account. One call without a filter returns the whole list: load it once and keep it.",
         "parameters": [{ "$ref": "#/components/parameters/CategoryIdFilter" }],
         "responses": {
           "200": {
@@ -206,7 +207,7 @@
         "operationId": "getSubcategoryPrice",
         "tags": ["catalog"],
         "summary": "Get item price",
-        "description": "Returns the current price of one item for your account, with any discount already applied.\n\n`unit_price` is exactly what your wallet will be charged per unit. Pass it as `expected_unit_price` on `POST /orders/create` to get price protection: if the price moves above that value before the order is accepted, the order is rejected with `PRICE_INCREASED` instead of silently costing more.\n\nAn item that exists but cannot be sold right now answers `PRODUCT_UNAVAILABLE` (HTTP 409, action `RETRY_LATER`).\n\n`in_stock` is the same flag as on `GET /catalog/subcategories`: whether the item can be ordered right now, refreshed about once a minute.\n\nRate limit: 5000 requests / 60 s per account, shared across all catalog endpoints.",
+        "description": "Returns the current price of one item for your account, with any discount already applied.\n\n`unit_price` is exactly what your wallet will be charged per unit. Pass it as `expected_unit_price` on `POST /orders/create` to get price protection: if the price moves above that value before the order is accepted, the order is rejected with `PRICE_INCREASED` instead of silently costing more.\n\nAn item that exists but cannot be sold right now answers `PRODUCT_UNAVAILABLE` (HTTP 409, action `RETRY_LATER`).\n\n`in_stock` is the same flag as on `GET /catalog/subcategories`: whether the item can be ordered right now, refreshed about once a minute.\n\nRate limit: 600 requests / 60 s per account, shared by item price and category requirements.",
         "parameters": [{ "$ref": "#/components/parameters/ItemIdPath" }],
         "responses": {
           "200": {
@@ -252,7 +253,7 @@
         "operationId": "getCategoryRequirements",
         "tags": ["catalog"],
         "summary": "Get category requirements",
-        "description": "Returns the field descriptors a given game needs in order to identify a player — player ID, server, region, and so on.\n\nDrive your checkout form from this response rather than hardcoding fields per game: the same descriptors are what `POST /player/validate` and the `requirements` object of `POST /orders/create` expect. Each descriptor carries a `data_type` (`text`, `number`, `single_select`, `multi_select`) and, for select types, the permitted `select_options`.\n\nRate limit: 5000 requests / 60 s per account, shared across all catalog endpoints.",
+        "description": "Returns the field descriptors a given game needs in order to identify a player — player ID, server, region, and so on.\n\nDrive your checkout form from this response rather than hardcoding fields per game: the same descriptors are what `POST /player/validate` and the `requirements` object of `POST /orders/create` expect. Each descriptor carries a `data_type` (`text`, `number`, `single_select`, `multi_select`) and, for select types, the permitted `select_options`.\n\nRate limit: 600 requests / 60 s per account, shared by item price and category requirements.",
         "parameters": [{ "$ref": "#/components/parameters/CategoryIdPath" }],
         "responses": {
           "200": {
@@ -473,7 +474,7 @@
         "operationId": "createOrder",
         "tags": ["orders"],
         "summary": "Create an order",
-        "description": "Places an order and debits your wallet immediately. Fulfilment then runs asynchronously, so a successful call normally returns `status: \"pending\"` — poll `GET /orders/{orderId}` for the terminal status.\n\n**Idempotency.** You generate `order_id` yourself, and it is the idempotency key. Generate it once, before the first attempt, and reuse the identical UUID for every retry: an `order_id` can create at most one order, so a retry can never charge you twice. If an earlier attempt already created the order, the retry is refused with `DUPLICATE_ORDER` (HTTP 409, action `CHECK_ORDER`) — read the order with `GET /orders/{orderId}` instead of creating another. Never generate a fresh UUID inside a retry loop.\n\n**Price protection.** Send `expected_unit_price` (from `GET /catalog/subcategory/{itemId}/price`). If the live price has risen above it, the order is rejected with `PRICE_INCREASED` rather than charging more than you quoted your customer.\n\n**Errors.** Every refusal carries `action`. `INTERNAL_ERROR` is safe to retry with the same `order_id`. `PLAYER_CHECK_UNAVAILABLE` (HTTP 503) means the player ID could not be checked and was not rejected; `PRODUCT_UNAVAILABLE` (HTTP 409) means the product cannot be sold right now; `PRICING_UPDATING` (HTTP 409) means its price is being refreshed — send the same request again after `retry_after` seconds.\n\n**Response shape.** This operation is the one place where the payload is wrapped twice: the order object sits at `data.data`, not `data`. This is a known quirk of the live API and is documented here so generated clients read the right path.\n\nRate limit: 5000 requests / 60 s per account.",
+        "description": "Places an order and debits your wallet immediately. Fulfilment then runs asynchronously, so a successful call normally returns `status: \"pending\"` — poll `GET /orders/{orderId}` for the terminal status.\n\n**Idempotency.** You generate `order_id` yourself, and it is the idempotency key. Generate it once, before the first attempt, and reuse the identical UUID for every retry: an `order_id` can create at most one order, so a retry can never charge you twice. If an earlier attempt already created the order, the retry is refused with `DUPLICATE_ORDER` (HTTP 409, action `CHECK_ORDER`) — read the order with `GET /orders/{orderId}` instead of creating another. Never generate a fresh UUID inside a retry loop.\n\n**Price protection.** Send `expected_unit_price` (from `GET /catalog/subcategory/{itemId}/price`). If the live price has risen above it, the order is rejected with `PRICE_INCREASED` rather than charging more than you quoted your customer.\n\n**Errors.** Every refusal carries `action`. `INTERNAL_ERROR` is safe to retry with the same `order_id`. `PLAYER_CHECK_UNAVAILABLE` (HTTP 503) means the player ID could not be checked and was not rejected; `PRODUCT_UNAVAILABLE` (HTTP 409) means the product cannot be sold right now; `PRICING_UPDATING` (HTTP 409) means its price is being refreshed — send the same request again after `retry_after` seconds.\n\n**Response shape.** This operation is the one place where the payload is wrapped twice: the order object sits at `data.data`, not `data`. This is a known quirk of the live API and is documented here so generated clients read the right path.\n\nRate limit: 600 requests / 60 s per account.",
         "requestBody": {
           "required": true,
           "content": {
@@ -984,17 +985,17 @@
       "XRateLimitLimit": {
         "description": "Requests permitted per window for the rate-limit bucket this endpoint belongs to.",
         "schema": { "type": "integer", "minimum": 0 },
-        "example": 80
+        "example": 600
       },
       "XRateLimitRemaining": {
         "description": "Requests still available in the current window. Watch this and back off before it reaches zero.",
         "schema": { "type": "integer", "minimum": 0 },
-        "example": 79
+        "example": 599
       },
       "XRateLimitReset": {
-        "description": "Unix epoch seconds at which the current window resets.",
+        "description": "Seconds until the current window resets.",
         "schema": { "type": "integer", "minimum": 0 },
-        "example": 1718452860
+        "example": 45
       },
       "RetryAfter": {
         "description": "Seconds to wait before sending the same request again. Sent whenever the error body's `retry_after` is set.",
@@ -1202,7 +1203,8 @@
           "description": { "type": ["string", "null"], "examples": ["Garena Free Fire diamonds"] },
           "image_url": { "type": ["string", "null"], "description": "Present only when `for_ui=true`." },
           "big_category_id": { "type": "integer", "format": "int64", "examples": [1] },
-          "big_category_name": { "type": ["string", "null"], "examples": ["Mobile Games"] }
+          "big_category_name": { "type": ["string", "null"], "examples": ["Mobile Games"] },
+          "region_note": { "type": ["string", "null"], "description": "Who can order from this category, in plain English: which countries' players, which account or game edition, any sign-in needs. Read it before choosing a category for a player. Null when none is written.", "examples": ["Players from Thailand only."] }
         }
       },
       "Subcategory": {
@@ -1686,7 +1688,7 @@
                     "retryable": true,
                     "retry_after": 45,
                     "details": {
-                      "limit": 80,
+                      "limit": 2,
                       "remaining": 0,
                       "retry_after": 45,
                       "window_seconds": 60

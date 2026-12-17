@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "shop2topup"
-version = "1.0.0"
+version = "1.1.0"
 description = "Official Python SDK for the Shop2Topup Reseller API: game top-ups and gift cards paid from your wallet."
 readme = "README.md"
 license = { text = "MIT" }

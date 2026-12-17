@@ -105,6 +105,9 @@ class Category:
     game_id: Optional[int] = None
     game_name: Optional[str] = None
     raw: Dict[str, Any] = field(default_factory=dict, repr=False)
+    # Who can order from this category (countries, account or edition, sign-in needs), in plain
+    # English; None when none is written. Last, so positional construction stays as in 1.0.
+    region_note: Optional[str] = None
 
     @classmethod
     def from_api(cls, raw: Dict[str, Any]) -> "Category":
@@ -116,6 +119,7 @@ class Category:
             game_id=_int(raw.get("big_category_id")),
             game_name=_str(raw.get("big_category_name")),
             raw=raw,
+            region_note=_str(raw.get("region_note")),
         )
 
 

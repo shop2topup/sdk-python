@@ -65,7 +65,7 @@ class ConstructionTests(unittest.TestCase):
         t = FakeTransport(ok([]))
         client = Shop2Topup(API_KEY, base_url="https://x.test/api/endpoints/v1///", transport=t)
         client.catalog.games()
-        self.assertEqual(t.calls[0].url, "https://x.test/api/endpoints/v1/catalog/big-categories")
+        self.assertEqual(t.calls[0].url, "https://x.test/api/endpoints/v1/catalog/big-categories?for_ui=true")
         with mock.patch.dict(os.environ, {"SHOP2TOPUP_BASE_URL": "http://127.0.0.1:9/endpoints/v1/"}):
             self.assertEqual(Shop2Topup(API_KEY, transport=t).base_url, "http://127.0.0.1:9/endpoints/v1")
         env = {k: v for k, v in os.environ.items() if k != "SHOP2TOPUP_BASE_URL"}
@@ -82,7 +82,7 @@ class ConstructionTests(unittest.TestCase):
         self.assertEqual(post.headers["Authorization"], "Bearer " + API_KEY)
         self.assertEqual(post.headers["Accept"], "application/json")
         self.assertEqual(post.headers["Content-Type"], "application/json")
-        self.assertTrue(post.headers["User-Agent"].startswith("shop2topup-python/1.0.0 (python/"))
+        self.assertTrue(post.headers["User-Agent"].startswith("shop2topup-python/1.1.0 (python/"))
         self.assertTrue(post.headers["User-Agent"].endswith(" myshop/2.0"))
         self.assertEqual(post.timeout, 30.0)
         self.assertEqual(get.method, "GET")
@@ -95,7 +95,7 @@ class ConstructionTests(unittest.TestCase):
         a, b = new_order_id(), Shop2Topup.new_order_id()
         self.assertNotEqual(a, b)
         self.assertEqual(uuid.UUID(a).version, 4)
-        self.assertEqual(shop2topup.__version__, "1.0.0")
+        self.assertEqual(shop2topup.__version__, "1.1.0")
 
 
 class KeyNeverLeaksTests(unittest.TestCase):
@@ -157,13 +157,17 @@ class EnvelopeAndModelTests(unittest.TestCase):
     def test_games_categories_fields(self) -> None:
         t = FakeTransport(
             ok([{"id": 1, "name": "Mobile Games", "description": "d", "image_url": "https://i/1.webp"}]),
-            ok([{"id": 12, "name": "Free Fire", "big_category_id": 1, "big_category_name": "Mobile Games"}]),
+            ok([
+                {"id": 12, "name": "Free Fire", "big_category_id": 1, "big_category_name": "Mobile Games",
+                 "region_note": "Players from Thailand only."},
+                {"id": 13, "name": "Free Fire SG", "big_category_id": 1, "big_category_name": "Mobile Games"},
+            ]),
             ok([
                 {"field_name": "player_id", "data_type": "text", "placeholder": "Enter player ID"},
                 {"field_name": "server", "data_type": "single_select", "select_options": ["Asia", "Europe"]},
             ]),
         )
-        client, _ = make_client(t)
+        client, _ = make_client(t, catalog_cache=0)
         games = client.catalog.games(locale="fr", with_images=True)
         cats = client.catalog.categories(game_id=1)
         fields = client.catalog.fields(12)
@@ -171,6 +175,8 @@ class EnvelopeAndModelTests(unittest.TestCase):
         self.assertIn("locale=fr", t.calls[0].url)
         self.assertIn("for_ui=true", t.calls[0].url)
         self.assertEqual((cats[0].game_id, cats[0].game_name), (1, "Mobile Games"))
+        self.assertEqual(cats[0].region_note, "Players from Thailand only.")
+        self.assertIsNone(cats[1].region_note)
         self.assertIn("bigCategoryId=1", t.calls[1].url)
         self.assertEqual(t.calls[2].path, "/catalog/category/12/requirements")
         self.assertEqual([f.name for f in fields], ["player_id", "server"])
@@ -250,7 +256,7 @@ class EnvelopeAndModelTests(unittest.TestCase):
                 {"item_id": 3, "name": "Ammo", "category_id": 20, "price": 1, "in_stock": True, "product_type": "topup"},
             ]),
         )
-        client, _ = make_client(t)
+        client, _ = make_client(t, catalog_cache=0)
         found = client.catalog.find("pokemon")
         self.assertEqual(sorted(p.id for p in found), [1, 2])
         t.add(*[ok([]), ok([]), ok([

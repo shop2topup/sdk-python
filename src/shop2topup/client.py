@@ -4,16 +4,18 @@ from __future__ import annotations
 
 import os
 import re
+import threading
 import time
 from datetime import datetime, timezone
 from decimal import Decimal
-from typing import Any, Callable, Iterator, List, Mapping, Optional, Sequence, Union
+from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple, Union
 
 from . import _flows as flows
+from ._catalog_cache import CatalogCache, KeptList
 from ._flows import Call, Config, Flow, Now, Send, Sleep, T
-from ._util import Secret, valid_api_key
+from ._util import Secret, int_id, valid_api_key
 from .error_codes import ErrorCode
-from .errors import sdk_error
+from .errors import Shop2TopupError, sdk_error
 from .models import (
     Account,
     Category,
@@ -39,6 +41,7 @@ OnUpdate = Callable[[Order], Any]
 DEFAULT_TIMEOUT = 30.0
 DEFAULT_MAX_RETRIES = 2
 DEFAULT_MAX_RETRY_WAIT = 30.0
+DEFAULT_CATALOG_CACHE = 300.0
 WAIT_TIMEOUT = 600.0
 WAIT_FIRST_POLL = 2.0
 WAIT_POLL = 20.0
@@ -95,6 +98,11 @@ def make_config(
     )
 
 
+def make_catalog_cache(seconds: float) -> Optional[CatalogCache]:
+    keep = flows.seconds_option("catalog_cache", seconds, allow_zero=True)
+    return CatalogCache(keep) if keep > 0 else None
+
+
 class _Runner:
     """Performs the effects of a flow synchronously."""
 
@@ -102,6 +110,9 @@ class _Runner:
         self._transport = transport
         self._clock = clock
         self._sleep = sleep
+
+    def now(self) -> float:
+        return float(self._clock())
 
     def __call__(self, flow: Flow[T]) -> T:
         value: Any = None
@@ -141,15 +152,53 @@ class AccountService:
 
 
 class CatalogService:
-    def __init__(self, cfg: Config, run: _Runner) -> None:
+    """Games -> categories -> packs, prices, per-category fields.
+
+    The API allows 2 calls a minute for each of the three lists. So ``games``, ``categories``,
+    ``packs`` and ``find`` load a whole list once, keep it for ``catalog_cache`` seconds (default
+    300) and filter it on your side. ``price`` and ``fields`` are always live.
+    """
+
+    def __init__(self, cfg: Config, run: _Runner, cache: Optional[CatalogCache] = None) -> None:
         self._cfg = cfg
         self._run = run
+        self._cache = cache
+        self._guard = threading.Lock()
+        self._locks: Dict[Tuple[str, Optional[str]], threading.Lock] = {}
+
+    def _whole(self, cache: CatalogCache, path: str, locale: Optional[str] = None) -> KeptList:
+        key = (path, locale)
+        with self._guard:
+            slot = cache.slot(key)
+            lock = self._locks.setdefault(key, threading.Lock())
+            seen = slot.failures
+            serve, _ = slot.look(self._run.now())
+        if serve is not None:
+            return serve
+        with lock:  # one load at a time; the other threads wait for its result
+            with self._guard:
+                serve, old = slot.look(self._run.now())
+                if serve is not None:
+                    return serve
+                slot.raise_if_failed_since(seen)
+            try:
+                rows, locked = self._run(flows.catalog_whole(self._cfg, path, locale, once=old is not None))
+            except Shop2TopupError as err:
+                with self._guard:
+                    return slot.failed(self._run.now(), old, err)
+            with self._guard:
+                return slot.loaded(self._run.now(), KeptList(rows, locked))
 
     def games(self, *, locale: Optional[str] = None, with_images: bool = False) -> List[Game]:
+        if self._cache is not None:
+            return flows.games_from(self._whole(self._cache, flows.GAMES_PATH, locale).rows, with_images)
         return self._run(flows.catalog_games(self._cfg, locale, with_images))
 
     def categories(self, *, game_id: Optional[int] = None, locale: Optional[str] = None, with_images: bool = False) -> List[Category]:
         """Categories, optionally of one game. ``locale`` has no effect here today."""
+        game_id = int_id(game_id)
+        if self._cache is not None and flows.can_filter(game_id):
+            return flows.categories_from(self._whole(self._cache, flows.CATEGORIES_PATH).rows, game_id, with_images)
         return self._run(flows.catalog_categories(self._cfg, game_id, locale, with_images))
 
     def packs(self, *, category_id: Optional[int] = None, locale: Optional[str] = None, with_images: bool = False) -> List[Pack]:
@@ -157,6 +206,10 @@ class CatalogService:
 
         ``with_images`` and ``locale`` have no effect on packs today (``image_url`` None, descriptions not translated).
         """
+        category_id = int_id(category_id)
+        if self._cache is not None and flows.can_filter(category_id):
+            kept = self._whole(self._cache, flows.PACKS_PATH)
+            return flows.packs_from(kept.rows, kept.locked, category_id)
         return self._run(flows.catalog_packs(self._cfg, category_id, locale, with_images))
 
     def price(self, pack_id: int) -> PackPrice:
@@ -171,7 +224,15 @@ class CatalogService:
         return self._run(flows.catalog_fields(self._cfg, category_id))
 
     def find(self, text: str, *, type: Optional[str] = None) -> List[Pack]:
-        """Packs whose name, category name or game name contains ``text`` (case- and accent-insensitive)."""
+        """Packs whose name, category name or game name contains ``text`` (case- and accent-insensitive).
+
+        Searches the kept lists: no API call while they are fresh.
+        """
+        if self._cache is not None:
+            games = self._whole(self._cache, flows.GAMES_PATH)
+            categories = self._whole(self._cache, flows.CATEGORIES_PATH)
+            packs = self._whole(self._cache, flows.PACKS_PATH)
+            return flows.find_in(games, categories, packs, text, type)
         return self._run(flows.catalog_find(self._cfg, text, type))
 
 
@@ -348,6 +409,7 @@ class Shop2Topup:
         transport: Optional[Transport] = None,
         clock: Optional[Callable[[], float]] = None,
         sleep: Optional[Callable[[float], None]] = None,
+        catalog_cache: float = DEFAULT_CATALOG_CACHE,
     ) -> None:
         self._cfg = make_config(api_key, base_url, timeout, max_retries, max_retry_wait, webhook_secret, user_agent)
         if transport is not None and not callable(transport):
@@ -359,7 +421,7 @@ class Shop2Topup:
         the_clock = clock or time.time  # epoch seconds: wait deadlines and the webhook default "now"
         run = _Runner(transport or UrllibTransport(), the_clock, sleep or time.sleep)
         self.account = AccountService(self._cfg, run)
-        self.catalog = CatalogService(self._cfg, run)
+        self.catalog = CatalogService(self._cfg, run, make_catalog_cache(catalog_cache))
         self.players = PlayersService(self._cfg, run)
         self.orders = OrdersService(self._cfg, run)
         self.webhooks = WebhooksService(self._cfg, the_clock)

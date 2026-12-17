@@ -25,6 +25,8 @@ The catalogue has three levels:
 
 `fields` are the inputs a category needs from your buyer (`player_id`, `zone_id`, `server`…).
 
+A category's **region note** (Node and PHP `regionNote`, Python `region_note`, Go `RegionNote`; API `region_note`) says who can order from it, in plain English: which countries' players, which account or game edition, any sign-in need. For example "Players from Thailand only." or "Every account except China mainland server accounts." When a game has several categories (one per region), match your buyer to the note before you pick a category; an order for a player the category does not serve is refused, or fails and is refunded. It is empty when none is written.
+
 ---
 
 ## 2. Before you write code
@@ -222,14 +224,15 @@ The full list (every code, HTTP status, action) is exported by each SDK as `Erro
 
 | Call | Limit |
 |---|---|
-| catalogue (all five) | 5000 a minute, shared |
-| `orders.buy` | 5000 a minute |
+| `catalog.games` / `catalog.categories` / `catalog.packs` / `catalog.find` | 2 a minute for each of the three lists; **the SDK keeps each list 5 minutes**, so call them as often as you like |
+| `catalog.price` / `catalog.fields` | 600 a minute, shared |
+| `orders.buy` | 600 a minute |
 | `orders.get` | 3 a minute **per order** |
 | `orders.getMany` / `orders.list` | 2 calls a minute (`getMany` waits between its own calls past 100 ids) |
 | `account.get` | 60 a minute |
 | `players.check` | a daily quota per account **and pack** (the 429 tells you the quota and when it resets, at midnight UTC) |
 
-Cache the catalogue (games, categories, packs, fields) for a few minutes; it changes rarely. `pack.inStock` refreshes about once a minute.
+**The catalogue lists are kept for you (since 1.1.0).** `games`, `categories`, `packs` and `find` load a whole list once, keep it 5 minutes and filter it on your side: ten searches or ten category pages are one load. `pack.price` and `pack.inStock` in a list can therefore be up to 5 minutes old; `catalog.price(packId)` is always live, and the order is checked again when you place it. When a reload fails (a rate limit, a network problem), the old list is used for up to one hour. To change the time, set `catalogCache` (Python `catalog_cache`, Go `WithCatalogCache`), in seconds (Go: a duration); 0 asks the API on every call. The list is kept in memory, one per client: **make one client when your program starts, not one per request.** PHP forgets everything after each page, so the PHP SDK keeps the lists in a private folder of the system's temp folder (option `catalogCacheDir`); the files hold products and your prices, never your key. `games` in several languages: each `locale` is a list of its own.
 
 ---
 

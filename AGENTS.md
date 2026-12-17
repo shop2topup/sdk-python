@@ -24,19 +24,20 @@ Rules and recipes for AI coding tools writing code with `shop2topup` (Python 3.9
 ```python
 from shop2topup import Shop2Topup, AsyncShop2Topup, Shop2TopupError, ErrorCode, new_order_id, verify_webhook
 
-s2t = Shop2Topup(api_key=None, *, base_url=None, timeout=30, max_retries=2, max_retry_wait=30,
+s2t = Shop2Topup(api_key=None, *, base_url=None, timeout=30, max_retries=2, max_retry_wait=30, catalog_cache=300,
                  webhook_secret=None, user_agent=None, transport=None, clock=None, sleep=None)
 
 s2t.account.get() -> Account                                  # .email, .balance (Decimal)
 
 s2t.catalog.games(*, locale=None, with_images=False) -> list[Game]            # .id .name .description .image_url
-s2t.catalog.categories(*, game_id=None, locale=None, with_images=False) -> list[Category]  # .game_id .game_name; locale has no effect today
+s2t.catalog.categories(*, game_id=None, locale=None, with_images=False) -> list[Category]  # .game_id .game_name .region_note (who can order: match the player before picking); locale has no effect today
 s2t.catalog.packs(*, category_id=None, locale=None, with_images=False) -> list[Pack]
     # with_images and locale have no effect on packs today: .image_url None, descriptions not translated
     # Pack: .id .name .category_id .type ('topup'|'voucher') .in_stock .price (Decimal|None, a guide) .prices_locked
 s2t.catalog.price(pack_id) -> PackPrice                       # .price (Decimal, exact: send it as expected_price) .list_price .discount .in_stock .at
 s2t.catalog.fields(category_id) -> list[Field]                # [] for gift cards; .name .type ('text'|'number'|'single_select'|'multi_select') .placeholder .options
 s2t.catalog.find(text, *, type=None) -> list[Pack]            # name/category/game contains text, case+accent-insensitive
+# games, categories, packs, find: lists kept 5 min (catalog_cache, seconds), so call them freely with ONE client per process; price is always live
 
 s2t.players.check(*, pack_id, player_id, fields=None) -> PlayerCheck   # top-ups: .needed .player_id .player_name .region .zone_id
 

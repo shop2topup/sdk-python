@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.1.0 - 2026-12-17
+
+- `catalog.games / categories / packs / find` (sync and async) load each whole list once, keep it 5 minutes (new option `catalog_cache`, seconds; 0 = off) and filter it on your side, because the API now allows 2 calls a minute per list. Threads or tasks that start together share one load; when a reload fails the old list is used for up to one hour. `pack.price` and `pack.in_stock` in a list can be up to 5 minutes old; `catalog.price`, `catalog.fields`, `players` and `orders` are unchanged and always live. `raw` of a category or game may carry `image_url` without `with_images`.
+- `Category.region_note`: who can order from the category (countries, account or game edition, sign-in needs), in plain English, from the API's new `region_note`; `None` when none is written. Added as the last field, so positional construction stays as in 1.0. Match your buyer to it before picking one of a game's categories.
+
 ## 1.0.0 - 2026-12-02
 
 First release.

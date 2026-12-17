@@ -56,7 +56,7 @@ Yes, `quantity`. Top-ups (and per-unit packs) deliver each unit on its own, whic
 `OUT_OF_STOCK`: not enough stock for this quantity right now — there may be fewer left; try fewer, later, or another pack. `INSUFFICIENT_STOCK` (some packs only): fewer than you asked, and `err.availableQuantity` says how many — order that many.
 
 **What does `pack.inStock` promise?**
-It is refreshed about once a minute. It's a guide for your shop, not a reservation: the order is checked again when you place it.
+In a list it can be up to 5 minutes old (the SDK keeps lists that long); `catalog.price` gives the live one. It's a guide for your shop, not a reservation: the order is checked again when you place it.
 
 **Which ids should I store?**
 Your `orderId` (UUID) with your own order. `pack.id`, `category.id`, `game.id` for your catalogue mapping. You never need our internal ids.
@@ -105,7 +105,7 @@ Player checks have a daily quota per account and pack; the error carries the quo
 `orders.waitMany(ids)` or a scheduled `orders.getMany(ids)` (50 per call; past 100 ids it waits for the API's limit between calls, so 300 ids take about 2 minutes). Better: webhooks first, `getMany` as the back-up.
 
 **Should I cache the catalogue?**
-Yes, a few minutes. Prices change; take the exact one with `catalog.price` when the buyer is about to pay.
+The SDK does it for you since 1.1.0: each list is loaded once and kept 5 minutes (`catalogCache`), as long as you reuse one client. Prices change; take the exact one with `catalog.price` when the buyer is about to pay.
 
 **Do packs have images or translated descriptions?**
 Not yet: the server ignores `withImages` and `locale` for packs, and `locale` for categories (pack images come back empty). Only games (`catalog.games`) use `locale` today.
